@@ -1,0 +1,18 @@
+---
+trigger: always_on
+---
+
+# Repository Guidelines (`comment-viewer`)
+
+## Architecture Documentation
+- Read [docs/README.md](../../docs/README.md) first for the system map, `config.json` schema, and links to subsystem docs (`backend.md`, `database.md`, `protocol.md`, `frontend.md`).
+- When modifying Socket.IO events, SQLite schemas/indexes, `config.json` keys, or Yarn scripts, update the corresponding files in `docs/` in the same change.
+
+## Git & Runtime Artifacts
+- Match the repository's commit message style: short, lowercase, imperative subjects (e.g., `add ...`, `fix ...`). Never push unless explicitly requested.
+- Never commit runtime or build artifacts: `config.json`, `*.sqlite*`, `logs/`, `debug.txt`, or `dist/` (all gitignored).
+
+## Verification
+- This project has no automated test suite configured in `package.json`.
+- After editing files in `public/`, run `yarn build` (Parcel 2) to verify the bundle builds cleanly into `dist/` (which Express serves).
+- Respect `.eslintrc.json` rules (`es2020`, `prefer-const`, `no-unused-vars`, `gtag` global) when editing JavaScript files.
