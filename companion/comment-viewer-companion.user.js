@@ -428,6 +428,34 @@
         return null;
     }
 
+    function findAllContinuationsInObject(root, defaultEndpoint = 'next', results = [], visited = new Set()) {
+        if (!root || typeof root !== 'object' || visited.has(root)) {
+            return results;
+        }
+        visited.add(root);
+
+        if (Array.isArray(root)) {
+            for (const item of root) {
+                findAllContinuationsInObject(item, defaultEndpoint, results, visited);
+            }
+            return results;
+        }
+
+        if (root.continuationCommand?.token) {
+            const cont = extractContinuationFromEndpointObj(root, defaultEndpoint);
+            if (cont) {
+                results.push(cont);
+            }
+        }
+
+        for (const value of Object.values(root)) {
+            if (value && typeof value === 'object') {
+                findAllContinuationsInObject(value, defaultEndpoint, results, visited);
+            }
+        }
+        return results;
+    }
+
     function extractContinuationTarget(item, defaultEndpoint = 'next') {
         const cir = item?.continuationItemRenderer;
         if (!cir) {
@@ -1251,6 +1279,52 @@
                 }
             };
 
+            const processReplyItem = (item, entityMap, defaultEndpoint) => {
+                if (!item || typeof item !== 'object' || replies.length >= MAX_REPLIES) {
+                    return;
+                }
+
+                const thread = item.commentThreadRenderer;
+                if (thread) {
+                    const viewModel = thread.commentViewModel?.commentViewModel || thread.commentViewModel || null;
+                    const legacyRenderer = thread.comment?.commentRenderer || null;
+                    const parsed = parseCommentFromModelOrRenderer(viewModel, legacyRenderer, entityMap, true);
+                    if (parsed && parsed.id && !seenReplyIds.has(parsed.id)) {
+                        seenReplyIds.add(parsed.id);
+                        replies.push(parsed);
+                    }
+
+                    const repliesRenderer = thread.replies?.commentRepliesRenderer;
+                    if (repliesRenderer) {
+                        for (const list of [repliesRenderer.contents, repliesRenderer.subThreads]) {
+                            if (!Array.isArray(list)) {
+                                continue;
+                            }
+                            for (const child of list) {
+                                processReplyItem(child, entityMap, defaultEndpoint);
+                            }
+                        }
+                        for (const cont of findAllContinuationsInObject(repliesRenderer, defaultEndpoint)) {
+                            enqueueTarget(cont);
+                        }
+                    }
+                    return;
+                }
+
+                if (item.commentViewModel || item.commentRenderer) {
+                    const viewModel = item.commentViewModel?.commentViewModel || item.commentViewModel || null;
+                    const legacyRenderer = item.commentRenderer || null;
+                    const parsed = parseCommentFromModelOrRenderer(viewModel, legacyRenderer, entityMap, true);
+                    if (parsed && parsed.id && !seenReplyIds.has(parsed.id)) {
+                        seenReplyIds.add(parsed.id);
+                        replies.push(parsed);
+                    }
+                    return;
+                }
+
+                enqueueTarget(extractContinuationTarget(item, defaultEndpoint));
+            };
+
             while (tokenQueue.length > 0 && replies.length < MAX_REPLIES) {
                 const currentTarget = tokenQueue.shift();
                 const data = await this.postInnerTube(currentTarget.token, {
@@ -1276,31 +1350,7 @@
                     }
 
                     for (const item of items) {
-                        const thread = item?.commentThreadRenderer;
-                        if (thread) {
-                            const viewModel = thread.commentViewModel?.commentViewModel || thread.commentViewModel || null;
-                            const legacyRenderer = thread.comment?.commentRenderer || null;
-                            const parsed = parseCommentFromModelOrRenderer(viewModel, legacyRenderer, entityMap, true);
-                            if (parsed && parsed.id && !seenReplyIds.has(parsed.id)) {
-                                seenReplyIds.add(parsed.id);
-                                replies.push(parsed);
-                            }
-                            enqueueTarget(extractReplyContinuation(thread, currentTarget.endpoint));
-                            continue;
-                        }
-
-                        if (item?.commentViewModel || item?.commentRenderer) {
-                            const viewModel = item.commentViewModel?.commentViewModel || item.commentViewModel || null;
-                            const legacyRenderer = item.commentRenderer || null;
-                            const parsed = parseCommentFromModelOrRenderer(viewModel, legacyRenderer, entityMap, true);
-                            if (parsed && parsed.id && !seenReplyIds.has(parsed.id)) {
-                                seenReplyIds.add(parsed.id);
-                                replies.push(parsed);
-                            }
-                            continue;
-                        }
-
-                        enqueueTarget(extractContinuationTarget(item, currentTarget.endpoint));
+                        processReplyItem(item, entityMap, currentTarget.endpoint);
                     }
                 }
 
