@@ -14,5 +14,6 @@ trigger: always_on
 
 ## Verification
 - This project has no automated test suite configured in `package.json`.
-- After editing files in `public/`, run `yarn build` (Parcel 2) to verify the bundle builds cleanly into `dist/` (which Express serves).
+- This dev environment has **Deno** (`deno lint`, `deno eval`) and does **not** have Node.js/Yarn/npm installed—use Deno for local static linting and syntax checks (`globalThis` over `window` to satisfy `deno lint`'s `no-window` rule).
+- When Node.js/Yarn is available (e.g., CI or deployment), editing `public/` requires `yarn build` (Parcel 2) to rebuild `dist/` (which Express serves).
 - Respect `.eslintrc.json` rules (`es2020`, `prefer-const`, `no-unused-vars`, `gtag` global) when editing JavaScript files.
