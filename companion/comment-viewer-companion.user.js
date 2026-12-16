@@ -318,11 +318,20 @@
         if (!cir) {
             return null;
         }
-        return (
+        const direct =
             cir.continuationEndpoint?.continuationCommand?.token ||
             cir.button?.buttonRenderer?.command?.continuationCommand?.token ||
-            null
-        );
+            cir.button?.buttonRenderer?.serviceEndpoint?.continuationCommand?.token;
+        if (direct) {
+            return direct;
+        }
+        const commands = findAllByKey(cir, 'continuationCommand');
+        for (const cmd of commands) {
+            if (cmd?.token) {
+                return cmd.token;
+            }
+        }
+        return null;
     }
 
     function buildEntityMap(response) {
@@ -395,14 +404,25 @@
     }
 
     function extractReplyContinuation(thread) {
-        const contents = thread?.replies?.commentRepliesRenderer?.contents;
-        if (!Array.isArray(contents)) {
+        const repliesRenderer = thread?.replies?.commentRepliesRenderer;
+        if (!repliesRenderer) {
             return null;
         }
-        for (const item of contents) {
-            const token = extractContinuationToken(item);
-            if (token) {
-                return token;
+        for (const list of [repliesRenderer.contents, repliesRenderer.subThreads]) {
+            if (!Array.isArray(list)) {
+                continue;
+            }
+            for (const item of list) {
+                const token = extractContinuationToken(item);
+                if (token) {
+                    return token;
+                }
+            }
+        }
+        const commands = findAllByKey(repliesRenderer, 'continuationCommand');
+        for (const cmd of commands) {
+            if (cmd?.token) {
+                return cmd.token;
             }
         }
         return null;
@@ -575,7 +595,7 @@
             };
         }
 
-        async postNext(continuation) {
+        async postNext(continuation, { ignoreAbort = false } = {}) {
             if (!this._apiKey) {
                 throw new Error('Missing InnerTube API key.');
             }
@@ -587,7 +607,7 @@
 
             let lastErr = null;
             for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
-                if (this._aborted) {
+                if (!ignoreAbort && this._aborted) {
                     return null;
                 }
                 try {
@@ -607,7 +627,7 @@
                     lastErr = err;
                 }
 
-                if (attempt < MAX_RETRIES && !this._aborted) {
+                if (attempt < MAX_RETRIES && (ignoreAbort || !this._aborted)) {
                     const backoff = Math.min(4000, 500 * Math.pow(2, attempt));
                     await sleep(backoff);
                 }
@@ -795,61 +815,81 @@
             };
         }
 
+        hasReplyToken(commentId) {
+            return this._replyTokens.has(commentId);
+        }
+
         async fetchReplies(commentId) {
-            let nextToken = this._replyTokens.get(commentId) || null;
+            const initialToken = this._replyTokens.get(commentId) || null;
+            if (!initialToken) {
+                return [];
+            }
+
             const replies = [];
             const seenReplyIds = new Set();
+            const seenTokens = new Set([initialToken]);
+            const tokenQueue = [initialToken];
 
-            while (nextToken && replies.length < MAX_REPLIES) {
-                const data = await this.postNext(nextToken);
+            const enqueueToken = (token) => {
+                if (token && !seenTokens.has(token)) {
+                    seenTokens.add(token);
+                    tokenQueue.push(token);
+                }
+            };
+
+            while (tokenQueue.length > 0 && replies.length < MAX_REPLIES) {
+                const currentToken = tokenQueue.shift();
+                const data = await this.postNext(currentToken, { ignoreAbort: true });
                 if (!data) {
                     break;
                 }
 
                 const entityMap = buildEntityMap(data);
-                const endpoints = data?.onResponseReceivedEndpoints;
-                let followingToken = null;
-                let hadDuplicates = false;
+                const endpoints = [
+                    ...(Array.isArray(data?.onResponseReceivedEndpoints) ? data.onResponseReceivedEndpoints : []),
+                    ...(Array.isArray(data?.onResponseReceivedActions) ? data.onResponseReceivedActions : []),
+                ];
 
-                if (Array.isArray(endpoints)) {
-                    for (const endpoint of endpoints) {
-                        const items =
-                            endpoint?.appendContinuationItemsAction?.continuationItems ||
-                            endpoint?.reloadContinuationItemsCommand?.continuationItems;
-                        if (!Array.isArray(items)) {
+                for (const endpoint of endpoints) {
+                    const items =
+                        endpoint?.appendContinuationItemsAction?.continuationItems ||
+                        endpoint?.reloadContinuationItemsCommand?.continuationItems;
+                    if (!Array.isArray(items)) {
+                        continue;
+                    }
+
+                    for (const item of items) {
+                        const thread = item?.commentThreadRenderer;
+                        if (thread) {
+                            const viewModel = thread.commentViewModel?.commentViewModel || thread.commentViewModel || null;
+                            const legacyRenderer = thread.comment?.commentRenderer || null;
+                            const parsed = parseCommentFromModelOrRenderer(viewModel, legacyRenderer, entityMap, true);
+                            if (parsed && parsed.id && !seenReplyIds.has(parsed.id)) {
+                                seenReplyIds.add(parsed.id);
+                                replies.push(parsed);
+                            }
+                            enqueueToken(extractReplyContinuation(thread));
                             continue;
                         }
 
-                        for (const item of items) {
-                            const viewModel = item?.commentViewModel || null;
-                            const legacyRenderer = item?.commentRenderer || null;
-
-                            if (viewModel || legacyRenderer) {
-                                const parsed = parseCommentFromModelOrRenderer(viewModel, legacyRenderer, entityMap, true);
-                                if (parsed && parsed.id) {
-                                    if (seenReplyIds.has(parsed.id)) {
-                                        hadDuplicates = true;
-                                    } else {
-                                        seenReplyIds.add(parsed.id);
-                                        replies.push(parsed);
-                                    }
-                                }
-                                continue;
+                        if (item?.commentViewModel || item?.commentRenderer) {
+                            const viewModel = item.commentViewModel?.commentViewModel || item.commentViewModel || null;
+                            const legacyRenderer = item.commentRenderer || null;
+                            const parsed = parseCommentFromModelOrRenderer(viewModel, legacyRenderer, entityMap, true);
+                            if (parsed && parsed.id && !seenReplyIds.has(parsed.id)) {
+                                seenReplyIds.add(parsed.id);
+                                replies.push(parsed);
                             }
-
-                            const contToken = extractContinuationToken(item);
-                            if (contToken) {
-                                followingToken = contToken;
-                            }
+                            continue;
                         }
+
+                        enqueueToken(extractContinuationToken(item));
                     }
                 }
 
-                if (hadDuplicates || !followingToken || followingToken === nextToken) {
-                    break;
+                if (tokenQueue.length > 0 && replies.length < MAX_REPLIES) {
+                    await sleep(PAGE_DELAY_MS);
                 }
-                nextToken = followingToken;
-                await sleep(PAGE_DELAY_MS);
             }
 
             return replies;
@@ -1270,7 +1310,11 @@
                     )
                     + '</div>';
             }
-            document.getElementById(`repliesEE-${commentId}`).innerHTML = html;
+            const container = document.getElementById(`repliesEE-${commentId}`);
+            if (container) {
+                container.innerHTML = html;
+                container.style.display = 'block';
+            }
             displayedReplies.add(commentId);
             const btn = document.getElementById(`getReplies-${commentId}`);
             if (btn) {
@@ -1299,6 +1343,14 @@
             button.textContent = 'Loading...';
             try {
                 const replies = await scraper.fetchReplies(commentId);
+                if (replies.length === 0) {
+                    console.warn('[Companion] No replies returned for comment', commentId, {
+                        hasToken: scraper.hasReplyToken(commentId),
+                    });
+                    button.disabled = false;
+                    button.textContent = 'No replies found (retry)';
+                    return;
+                }
                 storedReplies[commentId] = replies;
                 populateLocalReplies(commentId);
             } catch (err) {
@@ -1577,7 +1629,12 @@
 
         // Capture-phase interception for Load All (when forced), Sort, Show More, Page Size, and Replies
         document.addEventListener('click', (event) => {
-            if (event.target.closest('#submitAll') && isForceLocalComments() && !isLoadingLocal) {
+            const targetEl = event.target instanceof Element ? event.target : null;
+            if (!targetEl) {
+                return;
+            }
+
+            if (targetEl.closest('#submitAll') && isForceLocalComments() && !isLoadingLocal) {
                 const videoId = resolveCurrentVideoId();
                 if (videoId) {
                     event.preventDefault();
@@ -1591,7 +1648,7 @@
                 return;
             }
 
-            const sortBtn = event.target.closest('#sortLoaded .sendSort');
+            const sortBtn = targetEl.closest('#sortLoaded .sendSort');
             if (sortBtn) {
                 event.preventDefault();
                 event.stopPropagation();
@@ -1603,7 +1660,7 @@
                 return;
             }
 
-            if (event.target.closest('#showMoreBtn')) {
+            if (targetEl.closest('#showMoreBtn')) {
                 event.preventDefault();
                 event.stopPropagation();
                 const btn = document.getElementById('showMoreBtn');
@@ -1613,7 +1670,7 @@
                 return;
             }
 
-            const replyBtn = event.target.closest('#commentsSection .showHideButton');
+            const replyBtn = targetEl.closest('#commentsSection .showHideButton');
             if (replyBtn) {
                 event.preventDefault();
                 event.stopPropagation();
