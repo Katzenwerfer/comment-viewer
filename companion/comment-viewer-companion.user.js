@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name        YouTube Comment Viewer Companion
 // @namespace   https://github.com/sameerdash2/comment-viewer
-// @version     1.0.0
-// @description Fallback client-side YouTube comment loader for commentviewer.com when server limits or quota are hit.
+// @version     1.1.0
+// @description Fallback client-side YouTube video & Community Post comment loader for commentviewer.com.
 // @match       https://commentviewer.com/*
 // @grant       GM_xmlhttpRequest
 // @connect     www.youtube.com
@@ -21,7 +21,9 @@
 
     const ALLOWED_ENDPOINTS = [
         { method: 'GET', pattern: /^https:\/\/www\.youtube\.com\/watch\?/ },
+        { method: 'GET', pattern: /^https:\/\/www\.youtube\.com\/post\/[\w-]+(\?|$)/ },
         { method: 'POST', pattern: /^https:\/\/www\.youtube\.com\/youtubei\/v1\/next(\?|$)/ },
+        { method: 'POST', pattern: /^https:\/\/www\.youtube\.com\/youtubei\/v1\/browse(\?|$)/ },
     ];
     const FORBIDDEN_HEADERS = new Set(['cookie', 'origin', 'referer']);
 
@@ -45,6 +47,19 @@
         return escapeHtml(str).replace(/\r?\n/g, '<br>');
     }
 
+    function extractPostId(input) {
+        if (!input || typeof input !== 'string') {
+            return null;
+        }
+        const trimmed = input.trim().substring(0, 255);
+        const urlMatch = /(?:youtube\.com\/post\/|[?&]lb=)(Ug[\w-]{20,})/.exec(trimmed);
+        if (urlMatch) {
+            return urlMatch[1];
+        }
+        const rawMatch = /^(Ug[\w-]{20,})$/.exec(trimmed);
+        return rawMatch ? rawMatch[1] : null;
+    }
+
     function extractVideoId(input) {
         if (!input || typeof input !== 'string') {
             return null;
@@ -53,6 +68,18 @@
         const videoIdPattern = /(?:v=|youtu\.be\/|shorts\/|live\/)([\w-]{11})/;
         const match = videoIdPattern.exec(trimmed) ?? /([\w-]{11})$/.exec(trimmed);
         return match ? match[1] : null;
+    }
+
+    function extractTarget(input) {
+        const postId = extractPostId(input);
+        if (postId) {
+            return { type: 'post', id: postId };
+        }
+        const videoId = extractVideoId(input);
+        if (videoId) {
+            return { type: 'video', id: videoId };
+        }
+        return null;
     }
 
     function hasLinkedComment(input) {
@@ -241,6 +268,20 @@
         };
     }
 
+    function extractCompactCountFromText(raw) {
+        if (raw === null || raw === undefined) {
+            return { value: 0, text: '', approximate: false };
+        }
+        if (typeof raw === 'number') {
+            return parseCompactCount(raw);
+        }
+        const match = /(\d[\d,.]*\s*[KMB]?)\b/i.exec(String(raw));
+        if (!match) {
+            return { value: 0, text: '', approximate: false };
+        }
+        return parseCompactCount(match[1]);
+    }
+
     function extractRunsText(runsOrSimple) {
         if (!runsOrSimple) {
             return '';
@@ -281,15 +322,60 @@
         return results;
     }
 
-    function findCommentsContinuationInData(ytInitialData) {
+    function resolveInnerTubeEndpoint(apiUrl, fallback = 'next') {
+        if (typeof apiUrl === 'string') {
+            if (apiUrl.includes('/youtubei/v1/browse')) {
+                return 'browse';
+            }
+            if (apiUrl.includes('/youtubei/v1/next')) {
+                return 'next';
+            }
+        }
+        return fallback;
+    }
+
+    function extractContinuationFromEndpointObj(endpointObj, defaultEndpoint = 'next') {
+        const token = endpointObj?.continuationCommand?.token;
+        if (!token) {
+            return null;
+        }
+        const apiUrl = endpointObj?.commandMetadata?.webCommandMetadata?.apiUrl;
+        return {
+            token,
+            endpoint: resolveInnerTubeEndpoint(apiUrl, defaultEndpoint),
+        };
+    }
+
+    function findCommentsContinuationInData(ytInitialData, defaultEndpoint = 'next') {
         const contents = ytInitialData?.contents?.twoColumnWatchNextResults?.results?.results?.contents;
         if (Array.isArray(contents)) {
             for (const item of contents) {
                 const sec = item?.itemSectionRenderer;
                 if (sec && (sec.sectionIdentifier === 'comment-item-section' || sec.targetId === 'comments-section')) {
-                    const token = sec.contents?.[0]?.continuationItemRenderer?.continuationEndpoint?.continuationCommand?.token;
-                    if (token) {
-                        return token;
+                    const cont = extractContinuationTarget(sec.contents?.[0], defaultEndpoint);
+                    if (cont) {
+                        return cont;
+                    }
+                }
+            }
+        }
+
+        const tabs = ytInitialData?.contents?.twoColumnBrowseResultsRenderer?.tabs;
+        if (Array.isArray(tabs)) {
+            for (const tab of tabs) {
+                const sectionContents = tab?.tabRenderer?.content?.sectionListRenderer?.contents;
+                if (!Array.isArray(sectionContents)) {
+                    continue;
+                }
+                for (const item of sectionContents) {
+                    const sec = item?.itemSectionRenderer;
+                    if (sec && (sec.sectionIdentifier === 'comment-item-section' || sec.targetId === 'comments-section')) {
+                        for (const secItem of sec.contents || []) {
+                            const cont = extractContinuationTarget(secItem, defaultEndpoint);
+                            if (cont) {
+                                return cont;
+                            }
+                        }
                     }
                 }
             }
@@ -300,11 +386,9 @@
             for (const panel of panels) {
                 const renderer = panel?.engagementPanelSectionListRenderer;
                 if (renderer?.panelIdentifier === 'engagement-panel-comments-section') {
-                    const tokens = findAllByKey(renderer, 'continuationCommand');
-                    for (const cmd of tokens) {
-                        if (cmd?.token) {
-                            return cmd.token;
-                        }
+                    const cont = findFirstContinuationInObject(renderer, defaultEndpoint);
+                    if (cont) {
+                        return cont;
                     }
                 }
             }
@@ -313,25 +397,78 @@
         return null;
     }
 
-    function extractContinuationToken(item) {
+    function findFirstContinuationInObject(root, defaultEndpoint = 'next', visited = new Set()) {
+        if (!root || typeof root !== 'object' || visited.has(root)) {
+            return null;
+        }
+        visited.add(root);
+
+        if (Array.isArray(root)) {
+            for (const item of root) {
+                const found = findFirstContinuationInObject(item, defaultEndpoint, visited);
+                if (found) {
+                    return found;
+                }
+            }
+            return null;
+        }
+
+        if (root.continuationCommand?.token) {
+            return extractContinuationFromEndpointObj(root, defaultEndpoint);
+        }
+
+        for (const value of Object.values(root)) {
+            if (value && typeof value === 'object') {
+                const found = findFirstContinuationInObject(value, defaultEndpoint, visited);
+                if (found) {
+                    return found;
+                }
+            }
+        }
+        return null;
+    }
+
+    function findAllContinuationsInObject(root, defaultEndpoint = 'next', results = [], visited = new Set()) {
+        if (!root || typeof root !== 'object' || visited.has(root)) {
+            return results;
+        }
+        visited.add(root);
+
+        if (Array.isArray(root)) {
+            for (const item of root) {
+                findAllContinuationsInObject(item, defaultEndpoint, results, visited);
+            }
+            return results;
+        }
+
+        if (root.continuationCommand?.token) {
+            const cont = extractContinuationFromEndpointObj(root, defaultEndpoint);
+            if (cont) {
+                results.push(cont);
+            }
+        }
+
+        for (const value of Object.values(root)) {
+            if (value && typeof value === 'object') {
+                findAllContinuationsInObject(value, defaultEndpoint, results, visited);
+            }
+        }
+        return results;
+    }
+
+    function extractContinuationTarget(item, defaultEndpoint = 'next') {
         const cir = item?.continuationItemRenderer;
         if (!cir) {
             return null;
         }
         const direct =
-            cir.continuationEndpoint?.continuationCommand?.token ||
-            cir.button?.buttonRenderer?.command?.continuationCommand?.token ||
-            cir.button?.buttonRenderer?.serviceEndpoint?.continuationCommand?.token;
+            extractContinuationFromEndpointObj(cir.continuationEndpoint, defaultEndpoint) ||
+            extractContinuationFromEndpointObj(cir.button?.buttonRenderer?.command, defaultEndpoint) ||
+            extractContinuationFromEndpointObj(cir.button?.buttonRenderer?.serviceEndpoint, defaultEndpoint);
         if (direct) {
             return direct;
         }
-        const commands = findAllByKey(cir, 'continuationCommand');
-        for (const cmd of commands) {
-            if (cmd?.token) {
-                return cmd.token;
-            }
-        }
-        return null;
+        return findFirstContinuationInObject(cir, defaultEndpoint);
     }
 
     function buildEntityMap(response) {
@@ -403,7 +540,7 @@
         return null;
     }
 
-    function extractReplyContinuation(thread) {
+    function extractReplyContinuation(thread, defaultEndpoint = 'next') {
         const repliesRenderer = thread?.replies?.commentRepliesRenderer;
         if (!repliesRenderer) {
             return null;
@@ -413,19 +550,13 @@
                 continue;
             }
             for (const item of list) {
-                const token = extractContinuationToken(item);
-                if (token) {
-                    return token;
+                const cont = extractContinuationTarget(item, defaultEndpoint);
+                if (cont) {
+                    return cont;
                 }
             }
         }
-        const commands = findAllByKey(repliesRenderer, 'continuationCommand');
-        for (const cmd of commands) {
-            if (cmd?.token) {
-                return cmd.token;
-            }
-        }
-        return null;
+        return findFirstContinuationInObject(repliesRenderer, defaultEndpoint);
     }
 
     function synthesizeVideoObject(videoId, playerResponse, ytInitialData) {
@@ -519,6 +650,234 @@
         return videoObj;
     }
 
+    function pickBestThumbnailUrl(thumbnails) {
+        if (!Array.isArray(thumbnails) || thumbnails.length === 0) {
+            return '';
+        }
+        return thumbnails[thumbnails.length - 1]?.url || thumbnails[0]?.url || '';
+    }
+
+    function extractPostAttachment(attachment) {
+        if (!attachment || typeof attachment !== 'object') {
+            return null;
+        }
+
+        if (attachment.backstageImageRenderer) {
+            const url = pickBestThumbnailUrl(attachment.backstageImageRenderer.image?.thumbnails);
+            return url ? { type: 'images', images: [{ url }] } : null;
+        }
+
+        if (attachment.postMultiImageRenderer) {
+            const items = attachment.postMultiImageRenderer.images || [];
+            const images = items
+                .map((it) => ({
+                    url: pickBestThumbnailUrl(it?.backstageImageRenderer?.image?.thumbnails),
+                }))
+                .filter((img) => Boolean(img.url));
+            return images.length > 0 ? { type: 'images', images } : null;
+        }
+
+        if (attachment.pollRenderer) {
+            const poll = attachment.pollRenderer;
+            const choices = (poll.choices || []).map((c) => ({
+                text: extractRunsText(c?.text),
+                votePercentage: extractRunsText(c?.votePercentageIfSelected) || extractRunsText(c?.votePercentage) || '',
+                numVotes: c?.numVotes ?? null,
+            }));
+            return {
+                type: 'poll',
+                choices,
+                totalVotes: extractRunsText(poll.totalVotes),
+            };
+        }
+
+        if (attachment.quizRenderer) {
+            const quiz = attachment.quizRenderer;
+            const choices = (quiz.choices || []).map((c) => ({
+                text: extractRunsText(c?.text),
+                isCorrect: Boolean(c?.isCorrect),
+                explanation: extractRunsText(c?.explanation),
+            }));
+            return {
+                type: 'quiz',
+                choices,
+                totalVotes: extractRunsText(quiz.totalVotes),
+            };
+        }
+
+        if (attachment.videoRenderer) {
+            const vid = attachment.videoRenderer;
+            const videoId = vid.videoId || '';
+            const title = extractRunsText(vid.title);
+            const thumbnail = pickBestThumbnailUrl(vid.thumbnail?.thumbnails);
+            const lengthText = extractRunsText(vid.lengthText);
+            const channelName = extractRunsText(vid.ownerText || vid.shortBylineText);
+            return {
+                type: 'video',
+                videoId,
+                title,
+                thumbnail,
+                lengthText,
+                channelName,
+            };
+        }
+
+        if (attachment.playlistRenderer) {
+            const pl = attachment.playlistRenderer;
+            const playlistId = pl.playlistId || '';
+            const title = extractRunsText(pl.title);
+            const thumbnail = pickBestThumbnailUrl(pl.thumbnails?.[0]?.thumbnails || pl.thumbnail?.thumbnails);
+            const videoCountText = extractRunsText(pl.videoCountText || pl.videoCountShortText);
+            return {
+                type: 'playlist',
+                playlistId,
+                title,
+                thumbnail,
+                videoCountText,
+            };
+        }
+
+        return null;
+    }
+
+    function extractPostFailureReason(ytInitialData) {
+        const alerts = [
+            ...findAllByKey(ytInitialData, 'alertRenderer'),
+            ...findAllByKey(ytInitialData, 'alertWithButtonRenderer'),
+        ];
+        for (const alert of alerts) {
+            const text = extractRunsText(alert?.text);
+            if (text) {
+                return text;
+            }
+        }
+        return 'Community post not found, deleted, or members-only (requires sign-in).';
+    }
+
+    function synthesizePostObject(postId, ytInitialData) {
+        const thread = findAllByKey(ytInitialData, 'backstagePostThreadRenderer')[0] || null;
+        const sharedWrapper = thread?.post?.sharedPostRenderer || null;
+        const post = thread?.post?.backstagePostRenderer || sharedWrapper || null;
+        if (!post) {
+            throw new Error(extractPostFailureReason(ytInitialData));
+        }
+
+        const authorName = extractRunsText(post.authorText) || 'Unknown';
+        const channelId = post.authorEndpoint?.browseEndpoint?.browseId || '';
+        const rawAuthorPath = post.authorEndpoint?.commandMetadata?.webCommandMetadata?.url
+            || (channelId ? `/channel/${channelId}` : '');
+        const channelUrl = rawAuthorPath.startsWith('http')
+            ? rawAuthorPath
+            : (rawAuthorPath ? `https://www.youtube.com${rawAuthorPath}` : '');
+        const authorAvatar = pickBestThumbnailUrl(post.authorThumbnail?.thumbnails);
+        const publishedTimeText = extractRunsText(post.publishedTimeText);
+        const bodyText = extractRunsText(post.contentText || post.content);
+
+        const firstLine = bodyText
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .find((line) => line.length > 0) || '';
+        const titleSnippet = firstLine
+            ? (firstLine.length > 100 ? `${firstLine.slice(0, 97)}...` : firstLine)
+            : `Community Post by ${authorName}`;
+
+        const actionBtns = post.actionButtons?.commentActionButtonsRenderer;
+        const likeRaw = extractRunsText(post.voteCount)
+            || extractRunsText(actionBtns?.likeButton?.toggleButtonRenderer?.defaultText)
+            || actionBtns?.likeButton?.toggleButtonRenderer?.accessibility?.label
+            || '';
+        const likeParsed = extractCompactCountFromText(likeRaw);
+
+        const replyBtn = actionBtns?.replyButton?.buttonRenderer;
+        const replyVm = actionBtns?.replyButton?.buttonViewModel;
+        const commentRaw = extractRunsText(replyBtn?.text)
+            || replyBtn?.accessibility?.label
+            || replyBtn?.accessibilityData?.accessibilityData?.label
+            || replyVm?.title
+            || replyVm?.accessibilityText
+            || '';
+        let commentParsed = extractCompactCountFromText(commentRaw);
+        let commentCountKnown = commentParsed.value > 0;
+
+        if (!commentCountKnown) {
+            const headers = findAllByKey(ytInitialData, 'commentsHeaderRenderer');
+            for (const header of headers) {
+                const countStr = extractRunsText(header?.countText) || extractRunsText(header?.commentsCount);
+                if (countStr) {
+                    const parsed = extractCompactCountFromText(countStr);
+                    if (parsed.value > 0 || /^\s*0\b/.test(countStr)) {
+                        commentParsed = parsed;
+                        commentCountKnown = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (!commentCountKnown && Array.isArray(ytInitialData?.engagementPanels)) {
+            for (const panel of ytInitialData.engagementPanels) {
+                const renderer = panel?.engagementPanelSectionListRenderer;
+                if (renderer?.panelIdentifier === 'engagement-panel-comments-section') {
+                    const countText = extractRunsText(
+                        renderer?.header?.engagementPanelTitleHeaderRenderer?.contextualInfo
+                    );
+                    if (countText) {
+                        const parsed = extractCompactCountFromText(countText);
+                        if (parsed.value > 0 || /^\s*0\b/.test(countText)) {
+                            commentParsed = parsed;
+                            commentCountKnown = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let attachment = null;
+        if (sharedWrapper && !thread?.post?.backstagePostRenderer) {
+            const orig = sharedWrapper.originalPost?.backstagePostRenderer || null;
+            const origAuthor = orig ? extractRunsText(orig.authorText) : '';
+            const origPath = orig?.authorEndpoint?.commandMetadata?.webCommandMetadata?.url || '';
+            const origUrl = origPath.startsWith('http')
+                ? origPath
+                : (origPath ? `https://www.youtube.com${origPath}` : '');
+            attachment = {
+                type: 'sharedPost',
+                authorName: origAuthor,
+                authorUrl: origUrl,
+                publishedTimeText: orig ? extractRunsText(orig.publishedTimeText) : '',
+                bodyText: orig ? extractRunsText(orig.contentText || orig.content) : '',
+                nestedAttachment: orig ? extractPostAttachment(orig.backstageAttachment) : null,
+            };
+        } else {
+            attachment = extractPostAttachment(post.backstageAttachment);
+        }
+
+        return {
+            kind: 'post',
+            id: postId,
+            snippet: {
+                title: titleSnippet,
+                channelId,
+                channelTitle: authorName,
+                channelUrl,
+                authorAvatar,
+                publishedTimeText,
+            },
+            statistics: {
+                likeCount: likeParsed.value > 0 ? String(likeParsed.value) : undefined,
+                likeCountText: likeParsed.text,
+                commentCount: String(commentParsed.value),
+                commentCountText: commentParsed.text,
+                commentCountKnown,
+            },
+            postDetails: {
+                bodyText,
+                attachment,
+            },
+        };
+    }
+
     class LocalScraper {
         constructor() {
             this.reset();
@@ -526,6 +885,8 @@
 
         reset() {
             this._videoId = null;
+            this._targetType = 'video';
+            this._commentEndpoint = 'next';
             this._apiKey = null;
             this._context = null;
             this._initialContinuation = null;
@@ -536,6 +897,7 @@
             this._seqCounter = 0;
             this._indexedComments = 0;
             this._aborted = false;
+            this._prefetchedNewest = null;
             this._sortedCache = {};
             this._sortedCacheCount = -1;
         }
@@ -544,9 +906,28 @@
             this._aborted = true;
         }
 
+        _configureFromYtcfg(ytcfg) {
+            this._apiKey = ytcfg.INNERTUBE_API_KEY || null;
+            const cfgContext = ytcfg.INNERTUBE_CONTEXT || {};
+            const clientVersion = cfgContext.client?.clientVersion || ytcfg.INNERTUBE_CLIENT_VERSION || '2.20260101.00.00';
+
+            this._context = {
+                ...cfgContext,
+                client: {
+                    ...(cfgContext.client || {}),
+                    clientName: 'WEB',
+                    clientVersion,
+                    hl: 'en',
+                    gl: 'US',
+                },
+            };
+        }
+
         async fetchVideoContext(videoId) {
             this.reset();
             this._videoId = videoId;
+            this._targetType = 'video';
+            this._commentEndpoint = 'next';
 
             const res = await ytFetch(`https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}&hl=en`);
             if (!res.ok) {
@@ -568,38 +949,78 @@
                 throw new Error(reason);
             }
 
-            this._apiKey = ytcfg.INNERTUBE_API_KEY || null;
-            const cfgContext = ytcfg.INNERTUBE_CONTEXT || {};
-            const clientVersion = cfgContext.client?.clientVersion || ytcfg.INNERTUBE_CLIENT_VERSION || '2.20260101.00.00';
-
-            this._context = {
-                ...cfgContext,
-                client: {
-                    ...(cfgContext.client || {}),
-                    clientName: 'WEB',
-                    clientVersion,
-                    hl: 'en',
-                    gl: 'US',
-                },
-            };
+            this._configureFromYtcfg(ytcfg);
 
             const videoObject = synthesizeVideoObject(videoId, playerResponse, ytInitialData);
-            const initialToken = findCommentsContinuationInData(ytInitialData);
-            this._initialContinuation = initialToken;
-            this._commentsDisabled = !initialToken;
+            const initialCont = findCommentsContinuationInData(ytInitialData, 'next');
+            this._initialContinuation = initialCont?.token || null;
+            this._commentEndpoint = initialCont?.endpoint || 'next';
+            this._commentsDisabled = !this._initialContinuation;
 
             return {
                 videoObject,
                 commentsDisabled: this._commentsDisabled,
-                initialContinuation: initialToken,
+                initialContinuation: this._initialContinuation,
             };
         }
 
-        async postNext(continuation, { ignoreAbort = false } = {}) {
+        async fetchPostContext(postId) {
+            this.reset();
+            this._videoId = postId;
+            this._targetType = 'post';
+            this._commentEndpoint = 'browse';
+
+            const res = await ytFetch(`https://www.youtube.com/post/${encodeURIComponent(postId)}?hl=en`);
+            if (!res.ok) {
+                throw new Error(`Failed to fetch YouTube post page (HTTP ${res.status})`);
+            }
+
+            const html = res.text;
+            const ytcfg = extractYtcfg(html);
+            const ytInitialData = extractJsonObject(html, 'var ytInitialData = ')
+                || extractJsonObject(html, 'ytInitialData = ');
+
+            if (!ytInitialData) {
+                throw new Error('Could not parse YouTube Community Post page metadata.');
+            }
+
+            this._configureFromYtcfg(ytcfg);
+
+            const postObject = synthesizePostObject(postId, ytInitialData);
+            const initialCont = findCommentsContinuationInData(ytInitialData, 'browse');
+            this._initialContinuation = initialCont?.token || null;
+            this._commentEndpoint = initialCont?.endpoint || 'browse';
+            this._commentsDisabled = !this._initialContinuation;
+
+            if (!postObject.statistics.commentCountKnown && this._initialContinuation) {
+                try {
+                    const resolved = await this.resolveNewestContinuation(this._initialContinuation, this._commentEndpoint);
+                    if (resolved && !this._aborted) {
+                        this._prefetchedNewest = resolved;
+                        if (resolved.commentCount !== null) {
+                            postObject.statistics.commentCount = String(resolved.commentCount);
+                            postObject.statistics.commentCountText = resolved.commentCountText || resolved.commentCount.toLocaleString();
+                            postObject.statistics.commentCountKnown = true;
+                        }
+                    }
+                } catch {
+                    // Leave comment count unknown if initial probe fails; full fetch will retry
+                }
+            }
+
+            return {
+                videoObject: postObject,
+                commentsDisabled: this._commentsDisabled,
+                initialContinuation: this._initialContinuation,
+            };
+        }
+
+        async postInnerTube(continuation, { endpoint = this._commentEndpoint, ignoreAbort = false } = {}) {
             if (!this._apiKey) {
                 throw new Error('Missing InnerTube API key.');
             }
-            const url = `https://www.youtube.com/youtubei/v1/next?key=${encodeURIComponent(this._apiKey)}`;
+            const route = endpoint === 'browse' ? 'browse' : 'next';
+            const url = `https://www.youtube.com/youtubei/v1/${route}?key=${encodeURIComponent(this._apiKey)}`;
             const payload = JSON.stringify({
                 context: this._context,
                 continuation,
@@ -635,20 +1056,24 @@
             throw lastErr || new Error('Failed to fetch comments from YouTube.');
         }
 
-        async resolveNewestContinuation(initialToken) {
-            const firstResponse = await this.postNext(initialToken);
+        async resolveNewestContinuation(initialToken, initialEndpoint = this._commentEndpoint) {
+            const firstResponse = await this.postInnerTube(initialToken, { endpoint: initialEndpoint });
             if (!firstResponse) {
-                return { newestToken: null, initialResponse: null, commentCount: null };
+                return { newestCont: null, initialResponse: null, commentCount: null, commentCountText: '' };
             }
 
             let commentCount = null;
+            let commentCountText = '';
             const headers = findAllByKey(firstResponse, 'commentsHeaderRenderer');
             for (const header of headers) {
                 const countStr = extractRunsText(header?.countText) || extractRunsText(header?.commentsCount);
-                const parsed = parseCompactCount(countStr);
-                if (parsed.value > 0) {
-                    commentCount = parsed.value;
-                    break;
+                if (countStr) {
+                    const parsed = extractCompactCountFromText(countStr);
+                    if (parsed.value > 0 || /^\s*0\b/.test(countStr)) {
+                        commentCount = parsed.value;
+                        commentCountText = parsed.text || (parsed.value === 0 ? '0' : parsed.value.toLocaleString());
+                        break;
+                    }
                 }
             }
 
@@ -657,24 +1082,27 @@
                 const items = menu?.subMenuItems;
                 if (Array.isArray(items) && items.length > 0) {
                     const newestItem = items.find((it) => /newest/i.test(it?.title || '')) || items[1];
-                    const token = newestItem?.serviceEndpoint?.continuationCommand?.token;
-                    if (token) {
-                        return { newestToken: token, initialResponse: firstResponse, commentCount };
+                    const newestCont = extractContinuationFromEndpointObj(newestItem?.serviceEndpoint, initialEndpoint);
+                    if (newestCont) {
+                        return { newestCont, initialResponse: firstResponse, commentCount, commentCountText };
                     }
                 }
             }
 
-            return { newestToken: null, initialResponse: firstResponse, commentCount };
+            return { newestCont: null, initialResponse: firstResponse, commentCount, commentCountText };
         }
 
-        parseCommentsResponse(data) {
+        parseCommentsResponse(data, defaultEndpoint = this._commentEndpoint) {
             const entityMap = buildEntityMap(data);
-            const endpoints = data?.onResponseReceivedEndpoints;
-            if (!Array.isArray(endpoints)) {
-                return { addedCount: 0, nextToken: null };
+            const endpoints = [
+                ...(Array.isArray(data?.onResponseReceivedEndpoints) ? data.onResponseReceivedEndpoints : []),
+                ...(Array.isArray(data?.onResponseReceivedActions) ? data.onResponseReceivedActions : []),
+            ];
+            if (endpoints.length === 0) {
+                return { addedCount: 0, nextCont: null };
             }
 
-            let nextToken = null;
+            let nextCont = null;
             let addedCount = 0;
 
             for (const endpoint of endpoints) {
@@ -697,9 +1125,9 @@
                             parsed.seqIndex = this._seqCounter++;
                             this._comments.push(parsed);
 
-                            const replyToken = extractReplyContinuation(thread);
-                            if (replyToken) {
-                                this._replyTokens.set(parsed.id, replyToken);
+                            const replyCont = extractReplyContinuation(thread, defaultEndpoint);
+                            if (replyCont) {
+                                this._replyTokens.set(parsed.id, replyCont);
                             }
 
                             const indexed = 1 + parsed.totalReplyCount;
@@ -709,19 +1137,20 @@
                         continue;
                     }
 
-                    const contToken = extractContinuationToken(item);
-                    if (contToken) {
-                        nextToken = contToken;
+                    const contTarget = extractContinuationTarget(item, defaultEndpoint);
+                    if (contTarget) {
+                        nextCont = contTarget;
                     }
                 }
             }
 
-            return { addedCount, nextToken };
+            return { addedCount, nextCont };
         }
 
-        async fetchAllComments({ totalExpected = 0, onProgress, onComplete, onError }) {
+        async fetchAllComments({ totalExpected = 0, onCommentCount, onProgress, onComplete, onError }) {
             this._aborted = false;
             const startTime = Date.now();
+            let expectedTotal = totalExpected;
 
             try {
                 if (!this._initialContinuation) {
@@ -729,38 +1158,51 @@
                     return;
                 }
 
-                const { newestToken, initialResponse } = await this.resolveNewestContinuation(this._initialContinuation);
+                const prefetched = this._prefetchedNewest;
+                this._prefetchedNewest = null;
+                const { newestCont, initialResponse, commentCount } = prefetched
+                    || await this.resolveNewestContinuation(
+                        this._initialContinuation,
+                        this._commentEndpoint
+                    );
                 if (this._aborted) {
                     onComplete({ stoppedEarly: true, totalIndexed: this._indexedComments, totalThreads: this._comments.length });
                     return;
                 }
 
-                let nextToken = newestToken;
-                if (!nextToken && initialResponse) {
-                    const firstParsed = this.parseCommentsResponse(initialResponse);
-                    nextToken = firstParsed.nextToken;
-                    onProgress(this._indexedComments, null);
+                if (commentCount !== null && expectedTotal === 0) {
+                    expectedTotal = commentCount;
+                    if (typeof onCommentCount === 'function') {
+                        onCommentCount(commentCount);
+                    }
                 }
 
-                while (nextToken && !this._aborted) {
-                    const response = await this.postNext(nextToken);
+                let nextCont = newestCont;
+                if (!nextCont && initialResponse) {
+                    const firstParsed = this.parseCommentsResponse(initialResponse, this._commentEndpoint);
+                    nextCont = firstParsed.nextCont;
+                    onProgress(this._indexedComments, null, expectedTotal);
+                }
+
+                while (nextCont && nextCont.token && !this._aborted) {
+                    const response = await this.postInnerTube(nextCont.token, { endpoint: nextCont.endpoint });
                     if (!response || this._aborted) {
                         break;
                     }
 
-                    const { nextToken: followingToken } = this.parseCommentsResponse(response);
-                    nextToken = followingToken && followingToken !== nextToken ? followingToken : null;
+                    const { nextCont: followingCont } = this.parseCommentsResponse(response, nextCont.endpoint);
+                    nextCont = followingCont && followingCont.token !== nextCont.token ? followingCont : null;
 
                     const elapsedSec = Math.max((Date.now() - startTime) / 1000, 0.1);
                     const cps = this._indexedComments / elapsedSec;
                     let etaSeconds = null;
-                    if (totalExpected > this._indexedComments && cps > 0) {
-                        etaSeconds = Math.max(0, Math.floor((totalExpected - this._indexedComments) / cps));
+                    if (expectedTotal > this._indexedComments && cps > 0) {
+                        etaSeconds = Math.max(0, Math.floor((expectedTotal - this._indexedComments) / cps));
                     }
 
-                    onProgress(this._indexedComments, etaSeconds);
+                    onProgress(this._indexedComments, etaSeconds, expectedTotal);
 
-                    if (nextToken && !this._aborted) {
+                    if (nextCont && !this._aborted) {
                         await sleep(PAGE_DELAY_MS);
                     }
                 }
@@ -820,26 +1262,75 @@
         }
 
         async fetchReplies(commentId) {
-            const initialToken = this._replyTokens.get(commentId) || null;
-            if (!initialToken) {
+            const initialTarget = this._replyTokens.get(commentId) || null;
+            if (!initialTarget || !initialTarget.token) {
                 return [];
             }
 
             const replies = [];
             const seenReplyIds = new Set();
-            const seenTokens = new Set([initialToken]);
-            const tokenQueue = [initialToken];
+            const seenTokens = new Set([initialTarget.token]);
+            const tokenQueue = [initialTarget];
 
-            const enqueueToken = (token) => {
-                if (token && !seenTokens.has(token)) {
-                    seenTokens.add(token);
-                    tokenQueue.push(token);
+            const enqueueTarget = (target) => {
+                if (target && target.token && !seenTokens.has(target.token)) {
+                    seenTokens.add(target.token);
+                    tokenQueue.push(target);
                 }
             };
 
+            const processReplyItem = (item, entityMap, defaultEndpoint) => {
+                if (!item || typeof item !== 'object' || replies.length >= MAX_REPLIES) {
+                    return;
+                }
+
+                const thread = item.commentThreadRenderer;
+                if (thread) {
+                    const viewModel = thread.commentViewModel?.commentViewModel || thread.commentViewModel || null;
+                    const legacyRenderer = thread.comment?.commentRenderer || null;
+                    const parsed = parseCommentFromModelOrRenderer(viewModel, legacyRenderer, entityMap, true);
+                    if (parsed && parsed.id && !seenReplyIds.has(parsed.id)) {
+                        seenReplyIds.add(parsed.id);
+                        replies.push(parsed);
+                    }
+
+                    const repliesRenderer = thread.replies?.commentRepliesRenderer;
+                    if (repliesRenderer) {
+                        for (const list of [repliesRenderer.contents, repliesRenderer.subThreads]) {
+                            if (!Array.isArray(list)) {
+                                continue;
+                            }
+                            for (const child of list) {
+                                processReplyItem(child, entityMap, defaultEndpoint);
+                            }
+                        }
+                        for (const cont of findAllContinuationsInObject(repliesRenderer, defaultEndpoint)) {
+                            enqueueTarget(cont);
+                        }
+                    }
+                    return;
+                }
+
+                if (item.commentViewModel || item.commentRenderer) {
+                    const viewModel = item.commentViewModel?.commentViewModel || item.commentViewModel || null;
+                    const legacyRenderer = item.commentRenderer || null;
+                    const parsed = parseCommentFromModelOrRenderer(viewModel, legacyRenderer, entityMap, true);
+                    if (parsed && parsed.id && !seenReplyIds.has(parsed.id)) {
+                        seenReplyIds.add(parsed.id);
+                        replies.push(parsed);
+                    }
+                    return;
+                }
+
+                enqueueTarget(extractContinuationTarget(item, defaultEndpoint));
+            };
+
             while (tokenQueue.length > 0 && replies.length < MAX_REPLIES) {
-                const currentToken = tokenQueue.shift();
-                const data = await this.postNext(currentToken, { ignoreAbort: true });
+                const currentTarget = tokenQueue.shift();
+                const data = await this.postInnerTube(currentTarget.token, {
+                    endpoint: currentTarget.endpoint,
+                    ignoreAbort: true,
+                });
                 if (!data) {
                     break;
                 }
@@ -859,31 +1350,7 @@
                     }
 
                     for (const item of items) {
-                        const thread = item?.commentThreadRenderer;
-                        if (thread) {
-                            const viewModel = thread.commentViewModel?.commentViewModel || thread.commentViewModel || null;
-                            const legacyRenderer = thread.comment?.commentRenderer || null;
-                            const parsed = parseCommentFromModelOrRenderer(viewModel, legacyRenderer, entityMap, true);
-                            if (parsed && parsed.id && !seenReplyIds.has(parsed.id)) {
-                                seenReplyIds.add(parsed.id);
-                                replies.push(parsed);
-                            }
-                            enqueueToken(extractReplyContinuation(thread));
-                            continue;
-                        }
-
-                        if (item?.commentViewModel || item?.commentRenderer) {
-                            const viewModel = item.commentViewModel?.commentViewModel || item.commentViewModel || null;
-                            const legacyRenderer = item.commentRenderer || null;
-                            const parsed = parseCommentFromModelOrRenderer(viewModel, legacyRenderer, entityMap, true);
-                            if (parsed && parsed.id && !seenReplyIds.has(parsed.id)) {
-                                seenReplyIds.add(parsed.id);
-                                replies.push(parsed);
-                            }
-                            continue;
-                        }
-
-                        enqueueToken(extractContinuationToken(item));
+                        processReplyItem(item, entityMap, currentTarget.endpoint);
                     }
                 }
 
@@ -922,15 +1389,18 @@
         return date.toLocaleString();
     }
 
-    function renderCommentHtml(item, number, options, uploaderId, videoId, isReply = false) {
+    function renderCommentHtml(item, number, options, uploaderId, targetId, isReply = false, targetType = 'video') {
         const contentClass = isReply
             ? (options.showImg ? 'replyContent' : 'replyContentFull')
             : (options.showImg ? 'commentContent' : 'commentContentFull');
 
         const safeId = escapeHtml(item.id);
-        const safeVideoId = escapeHtml(videoId);
+        const safeTargetId = escapeHtml(targetId);
         const safeChannelId = escapeHtml(item.authorChannelId);
         const channelUrl = `https://www.youtube.com/channel/${safeChannelId}`;
+        const permalink = targetType === 'post'
+            ? `https://www.youtube.com/post/${safeTargetId}?lc=${safeId}`
+            : `https://www.youtube.com/watch?v=${safeTargetId}&lc=${safeId}`;
         const totalReplyCount = Number(item.totalReplyCount) || 0;
 
         let replySegment = '';
@@ -952,7 +1422,7 @@
             : '<div class="commentFooter"></div>';
 
         const numSegment = number > 0
-            ? `<span class="num"><a href="https://www.youtube.com/watch?v=${safeVideoId}&lc=${safeId}" class="noColor">#${number}</a></span>`
+            ? `<span class="num"><a href="${permalink}" class="noColor">#${number}</a></span>`
             : '';
 
         let authorClass = 'authorName';
@@ -973,7 +1443,7 @@
                 <span dir="auto"${opSegment}><a href="${channelUrl}" class="${authorClass}">${item.authorDisplayName}</a></span>
                 <span>|</span>
                 <span class="timeStamp">
-                    <a href="https://www.youtube.com/watch?v=${safeVideoId}&lc=${safeId}" class="noColor">${timeString}</a>
+                    <a href="${permalink}" class="noColor">${timeString}</a>
                 </span>
                 ${numSegment}
             </div>
@@ -1015,6 +1485,105 @@
                 color: var(--text-color, inherit);
                 vertical-align: middle;
             }
+            .cv-post-container {
+                margin-top: 0.75rem;
+                padding-top: 0.65rem;
+                border-top: 1px solid var(--border-color, rgba(0, 0, 0, 0.15));
+            }
+            .cv-post-body {
+                white-space: pre-wrap;
+                word-break: break-word;
+                line-height: 1.45;
+                font-size: 0.95rem;
+            }
+            .cv-post-body.cv-collapsed {
+                max-height: 8.7rem;
+                overflow: hidden;
+            }
+            .cv-post-toggle {
+                padding: 0;
+                margin-top: 0.25rem;
+                font-size: 0.85rem;
+                font-weight: 600;
+            }
+            .cv-post-attachments {
+                margin-top: 0.65rem;
+                display: flex;
+                flex-direction: column;
+                gap: 0.5rem;
+            }
+            .cv-post-images {
+                display: flex;
+                flex-wrap: wrap;
+                gap: 0.5rem;
+            }
+            .cv-post-img-link {
+                display: inline-block;
+                border-radius: 6px;
+                overflow: hidden;
+                border: 1px solid var(--border-color, rgba(0, 0, 0, 0.15));
+                background-color: var(--dark-6, rgba(0, 0, 0, 0.04));
+            }
+            .cv-post-img {
+                display: block;
+                max-width: 240px;
+                max-height: 220px;
+                object-fit: cover;
+            }
+            .cv-post-poll {
+                border: 1px solid var(--border-color, rgba(0, 0, 0, 0.15));
+                border-radius: 6px;
+                padding: 0.55rem 0.75rem;
+                background-color: var(--dark-6, rgba(0, 0, 0, 0.04));
+                max-width: 520px;
+            }
+            .cv-post-poll-option {
+                display: flex;
+                justify-content: space-between;
+                align-items: center;
+                gap: 0.75rem;
+                padding: 0.3rem 0.5rem;
+                margin-bottom: 0.3rem;
+                border: 1px solid var(--border-color, rgba(0, 0, 0, 0.12));
+                border-radius: 4px;
+                font-size: 0.9rem;
+            }
+            .cv-post-poll-option:last-of-type {
+                margin-bottom: 0;
+            }
+            .cv-post-poll-meta {
+                margin-top: 0.35rem;
+                font-size: 0.8rem;
+                opacity: 0.8;
+            }
+            .cv-post-embed {
+                display: flex;
+                align-items: center;
+                gap: 0.75rem;
+                padding: 0.5rem 0.65rem;
+                border: 1px solid var(--border-color, rgba(0, 0, 0, 0.15));
+                border-radius: 6px;
+                background-color: var(--dark-6, rgba(0, 0, 0, 0.04));
+                max-width: 560px;
+            }
+            .cv-post-embed-thumb {
+                width: 120px;
+                height: 68px;
+                object-fit: cover;
+                border-radius: 4px;
+                flex-shrink: 0;
+            }
+            .cv-post-shared {
+                padding: 0.6rem 0.75rem;
+                border-left: 3px solid var(--border-color, rgba(0, 0, 0, 0.25));
+                background-color: var(--dark-6, rgba(0, 0, 0, 0.04));
+                border-radius: 4px;
+            }
+            .cv-post-hidden-media {
+                font-size: 0.85rem;
+                opacity: 0.75;
+                font-style: italic;
+            }
         `;
         document.head.appendChild(style);
     }
@@ -1031,7 +1600,10 @@
         let isLoadingLocal = false;
         let isFetchingMeta = false;
         let prefetchedMeta = null;
-        let lastSubmittedInput = new URLSearchParams(globalThis.location.search).get('v') || '';
+        const initialUrlParams = new URLSearchParams(globalThis.location.search);
+        const initialPostParam = initialUrlParams.get('p') || initialUrlParams.get('lb') || '';
+        let lastSubmittedInput = initialPostParam || initialUrlParams.get('v') || '';
+        let currentTarget = extractTarget(lastSubmittedInput);
         let currentSort = 'dateOldest';
         let pageSize = Number(document.getElementById('pageSizeSelect')?.value) || 25;
         let commentNum = 0;
@@ -1039,6 +1611,12 @@
         let currentVideoObj = null;
         let storedReplies = {};
         let displayedReplies = new Set();
+
+        const enterIdInput = document.getElementById('enterID');
+        if (enterIdInput) {
+            enterIdInput.placeholder = 'Video, comment, or Community Post URL';
+            enterIdInput.setAttribute('aria-label', 'Video, comment, or Community Post URL');
+        }
 
         function injectOptionsCheckboxes() {
             const noImgEl = document.getElementById('noImg');
@@ -1112,16 +1690,110 @@
             };
         }
 
-        function resolveCurrentVideoId() {
-            const fromInput = extractVideoId(lastSubmittedInput);
+        function resolveCurrentTarget() {
+            if (currentTarget) {
+                return currentTarget;
+            }
+            const fromInput = extractTarget(lastSubmittedInput);
             if (fromInput) {
                 return fromInput;
             }
             const titleLink = document.getElementById('videoTitle');
             if (titleLink && titleLink.href) {
-                return extractVideoId(titleLink.href);
+                return extractTarget(titleLink.href);
             }
             return null;
+        }
+
+        function setVideoCardHeader(text) {
+            const head = document.querySelector('#videoColumn h5.head');
+            if (head) {
+                head.textContent = text;
+            }
+        }
+
+        function clearPostContainer() {
+            const existing = document.querySelector('#metadata .cv-post-container');
+            if (existing) {
+                existing.remove();
+            }
+        }
+
+        function buildAttachmentHtml(attachment, showImg) {
+            if (!attachment) {
+                return '';
+            }
+
+            if (attachment.type === 'images') {
+                const count = attachment.images.length;
+                if (!showImg) {
+                    return `<div class="cv-post-hidden-media">[${count} ${count === 1 ? 'image' : 'images'} hidden]</div>`;
+                }
+                const imgs = attachment.images
+                    .map((img) => {
+                        const safeUrl = escapeHtml(img.url);
+                        return `<a class="cv-post-img-link" href="${safeUrl}" target="_blank" rel="noopener noreferrer"><img class="cv-post-img" src="${safeUrl}" alt="Post image"></a>`;
+                    })
+                    .join('');
+                return `<div class="cv-post-images">${imgs}</div>`;
+            }
+
+            if (attachment.type === 'poll' || attachment.type === 'quiz') {
+                const rows = (attachment.choices || [])
+                    .map((choice) => {
+                        const mark = attachment.type === 'quiz' && choice.isCorrect ? ' &#x2713;' : '';
+                        const stat = choice.votePercentage
+                            ? `<span>${escapeHtml(choice.votePercentage)}</span>`
+                            : '';
+                        return `<div class="cv-post-poll-option"><span>${escapeHtml(choice.text)}${mark}</span>${stat}</div>`;
+                    })
+                    .join('');
+                const total = attachment.totalVotes
+                    ? `<div class="cv-post-poll-meta">${escapeHtml(attachment.totalVotes)}</div>`
+                    : '';
+                return `<div class="cv-post-poll">${rows}${total}</div>`;
+            }
+
+            if (attachment.type === 'video' && attachment.videoId) {
+                const safeUrl = `https://www.youtube.com/watch?v=${escapeHtml(attachment.videoId)}`;
+                const thumb = showImg && attachment.thumbnail
+                    ? `<img class="cv-post-embed-thumb" src="${escapeHtml(attachment.thumbnail)}" alt="Video thumbnail">`
+                    : '';
+                const metaParts = [attachment.channelName, attachment.lengthText].filter(Boolean).map(escapeHtml);
+                return `<div class="cv-post-embed">
+                    ${thumb}
+                    <div>
+                        <div><a href="${safeUrl}" target="_blank" rel="noopener noreferrer"><strong>${escapeHtml(attachment.title || attachment.videoId)}</strong></a></div>
+                        ${metaParts.length ? `<div class="cv-post-poll-meta">${metaParts.join(' · ')}</div>` : ''}
+                    </div>
+                </div>`;
+            }
+
+            if (attachment.type === 'playlist' && attachment.playlistId) {
+                const safeUrl = `https://www.youtube.com/playlist?list=${escapeHtml(attachment.playlistId)}`;
+                const thumb = showImg && attachment.thumbnail
+                    ? `<img class="cv-post-embed-thumb" src="${escapeHtml(attachment.thumbnail)}" alt="Playlist thumbnail">`
+                    : '';
+                return `<div class="cv-post-embed">
+                    ${thumb}
+                    <div>
+                        <div><a href="${safeUrl}" target="_blank" rel="noopener noreferrer"><strong>${escapeHtml(attachment.title || 'Playlist')}</strong></a></div>
+                        ${attachment.videoCountText ? `<div class="cv-post-poll-meta">${escapeHtml(attachment.videoCountText)}</div>` : ''}
+                    </div>
+                </div>`;
+            }
+
+            if (attachment.type === 'sharedPost') {
+                const author = attachment.authorUrl
+                    ? `<a href="${escapeHtml(attachment.authorUrl)}" target="_blank" rel="noopener noreferrer"><strong>${escapeHtml(attachment.authorName || 'Original author')}</strong></a>`
+                    : `<strong>${escapeHtml(attachment.authorName || 'Original author')}</strong>`;
+                const time = attachment.publishedTimeText ? ` <span class="gray">· ${escapeHtml(attachment.publishedTimeText)}</span>` : '';
+                const body = attachment.bodyText ? `<div class="cv-post-body mt-1">${formatTextAsHtml(attachment.bodyText)}</div>` : '';
+                const nested = attachment.nestedAttachment ? `<div class="mt-2">${buildAttachmentHtml(attachment.nestedAttachment, showImg)}</div>` : '';
+                return `<div class="cv-post-shared"><div>${author}${time}</div>${body}${nested}</div>`;
+            }
+
+            return '';
         }
 
         function removeFallbackButtons() {
@@ -1170,6 +1842,10 @@
 
         function renderVideoMetadata(videoObj, options, commentsDisabled) {
             document.getElementById('intro').style.display = 'none';
+            setVideoCardHeader('Video');
+            clearPostContainer();
+            document.getElementById('viewcount').style.display = '';
+
             const thumbCol = document.getElementById('thumbCol');
             const thumb = document.getElementById('thumb');
             if (options.showImg) {
@@ -1224,6 +1900,96 @@
             document.getElementById('videoColumn').style.display = 'block';
         }
 
+        function renderPostMetadata(postObj, options, commentsDisabled) {
+            document.getElementById('intro').style.display = 'none';
+            setVideoCardHeader('Community Post');
+            clearPostContainer();
+
+            document.getElementById('thumbCol').style.display = 'none';
+            const viewcountEl = document.getElementById('viewcount');
+            viewcountEl.style.display = 'none';
+            viewcountEl.textContent = '';
+
+            const titleEl = document.getElementById('videoTitle');
+            titleEl.textContent = postObj.snippet.title;
+            titleEl.href = `https://www.youtube.com/post/${postObj.id}`;
+
+            const uploaderEl = document.getElementById('uploader');
+            uploaderEl.textContent = postObj.snippet.channelTitle;
+            uploaderEl.href = postObj.snippet.channelUrl
+                || `https://www.youtube.com/channel/${postObj.snippet.channelId}`;
+
+            let ratingsSec = '<span class="icon-thumbs-up"></span> <span class="gray">Ratings unavailable.</span>';
+            if (postObj.statistics.likeCountText) {
+                ratingsSec = `<span class="icon-thumbs-up"></span> ${escapeHtml(postObj.statistics.likeCountText)}`;
+            } else if (typeof postObj.statistics.likeCount !== 'undefined') {
+                ratingsSec = `<span class="icon-thumbs-up"></span> ~${Number(postObj.statistics.likeCount).toLocaleString()}`;
+            }
+            document.getElementById('ratings').innerHTML = ratingsSec;
+
+            const postedText = postObj.snippet.publishedTimeText
+                ? escapeHtml(postObj.snippet.publishedTimeText)
+                : '<span class="gray">(No date)</span>';
+            document.getElementById('vidTimestamp').innerHTML = `<b><span class="icon-calendar"></span> Posted:</b> ${postedText}`;
+
+            const commentCount = Number(postObj.statistics.commentCount) || 0;
+            const commentKnown = Boolean(postObj.statistics.commentCountKnown) || commentCount > 0;
+            const commentLabel = postObj.statistics.commentCountText || commentCount.toLocaleString();
+            document.getElementById('commentInfo').innerHTML = commentsDisabled
+                ? '<span class="icon-comment"></span>&nbsp;<span class="gray">Comments are disabled.</span>'
+                : `<span class="icon-comment"></span>&nbsp;${commentKnown ? escapeHtml(commentLabel) : 'Unknown'} comments`;
+
+            const metadataEl = document.getElementById('metadata');
+            const bodyText = postObj.postDetails?.bodyText || '';
+            const attachment = postObj.postDetails?.attachment || null;
+            const attachmentHtml = buildAttachmentHtml(attachment, options.showImg);
+
+            if (metadataEl && (bodyText || attachmentHtml)) {
+                const container = document.createElement('div');
+                container.className = 'cv-post-container';
+
+                if (bodyText) {
+                    const isLong = bodyText.length > 400 || bodyText.split(/\r?\n/).length > 6;
+                    const bodyDiv = document.createElement('div');
+                    bodyDiv.className = isLong ? 'cv-post-body cv-collapsed' : 'cv-post-body';
+                    bodyDiv.innerHTML = formatTextAsHtml(bodyText);
+                    container.appendChild(bodyDiv);
+
+                    if (isLong) {
+                        const toggleBtn = document.createElement('button');
+                        toggleBtn.type = 'button';
+                        toggleBtn.className = 'btn btn-link cv-post-toggle';
+                        toggleBtn.textContent = 'Show more';
+                        toggleBtn.addEventListener('click', () => {
+                            const collapsed = bodyDiv.classList.toggle('cv-collapsed');
+                            toggleBtn.textContent = collapsed ? 'Show more' : 'Show less';
+                        });
+                        container.appendChild(toggleBtn);
+                    }
+                }
+
+                if (attachmentHtml) {
+                    const attDiv = document.createElement('div');
+                    attDiv.className = 'cv-post-attachments';
+                    attDiv.innerHTML = attachmentHtml;
+                    container.appendChild(attDiv);
+                }
+
+                metadataEl.appendChild(container);
+            }
+
+            document.getElementById('info').style.display = 'block';
+            document.getElementById('videoColumn').style.display = 'block';
+        }
+
+        function renderMetadataForTarget(metaObj, options, commentsDisabled) {
+            if (metaObj?.kind === 'post') {
+                renderPostMetadata(metaObj, options, commentsDisabled);
+            } else {
+                renderVideoMetadata(metaObj, options, commentsDisabled);
+            }
+        }
+
         function updateProgressUI(count, etaSeconds, totalExpected) {
             const progressGreen = document.getElementById('progressGreen');
             const loadPercentage = document.getElementById('loadPercentage');
@@ -1273,6 +2039,7 @@
             }
 
             const paddingX = currentOptions.showImg ? '2' : '3';
+            const targetType = currentVideoObj?.kind === 'post' ? 'post' : 'video';
             let addHtml = '';
             for (const item of result.items) {
                 commentNum++;
@@ -1283,7 +2050,8 @@
                         currentOptions,
                         currentVideoObj.snippet.channelId,
                         currentVideoObj.id,
-                        false
+                        false,
+                        targetType
                     )
                     + '</li>';
             }
@@ -1297,6 +2065,7 @@
 
         function populateLocalReplies(commentId) {
             const replies = storedReplies[commentId] || [];
+            const targetType = currentVideoObj?.kind === 'post' ? 'post' : 'video';
             let html = '';
             for (let i = 0; i < replies.length; i++) {
                 html += '<div class="mt-2">'
@@ -1306,7 +2075,8 @@
                         currentOptions,
                         currentVideoObj.snippet.channelId,
                         currentVideoObj.id,
-                        true
+                        true,
+                        targetType
                     )
                     + '</div>';
             }
@@ -1360,10 +2130,14 @@
             }
         }
 
-        async function startLocalLoad(videoId) {
-            if (isLoadingLocal) {
+        async function startLocalLoad(targetInput) {
+            const target = typeof targetInput === 'string'
+                ? { type: 'video', id: targetInput }
+                : targetInput;
+            if (!target || !target.id || isLoadingLocal) {
                 return;
             }
+            currentTarget = target;
             isLoadingLocal = true;
             localMode = true;
             currentOptions = readUserOptions();
@@ -1408,18 +2182,24 @@
             try {
                 let videoObject;
                 let commentsDisabled;
-                if (prefetchedMeta && prefetchedMeta.videoId === videoId) {
+                if (
+                    prefetchedMeta &&
+                    prefetchedMeta.targetType === target.type &&
+                    prefetchedMeta.targetId === target.id
+                ) {
                     videoObject = prefetchedMeta.videoObject;
                     commentsDisabled = prefetchedMeta.commentsDisabled;
                     prefetchedMeta = null;
+                } else if (target.type === 'post') {
+                    ({ videoObject, commentsDisabled } = await scraper.fetchPostContext(target.id));
                 } else {
-                    ({ videoObject, commentsDisabled } = await scraper.fetchVideoContext(videoId));
+                    ({ videoObject, commentsDisabled } = await scraper.fetchVideoContext(target.id));
                 }
                 currentVideoObj = videoObject;
 
                 const videoColVisible = document.getElementById('videoColumn').style.display === 'block';
                 if (!videoColVisible) {
-                    renderVideoMetadata(videoObject, currentOptions, commentsDisabled);
+                    renderMetadataForTarget(videoObject, currentOptions, commentsDisabled);
                 }
 
                 if (commentsDisabled) {
@@ -1427,18 +2207,25 @@
                     if (stopBtn) {
                         stopBtn.style.display = 'none';
                     }
-                    showNote('Comments are disabled on this video.');
+                    showNote(target.type === 'post' ? 'Comments are disabled on this post.' : 'Comments are disabled on this video.');
                     isLoadingLocal = false;
                     return;
                 }
 
-                const totalExpected = Number(videoObject.statistics.commentCount) || 0;
+                let totalExpected = Number(videoObject.statistics.commentCount) || 0;
                 const hadLinked = hasLinkedComment(lastSubmittedInput);
 
                 await scraper.fetchAllComments({
                     totalExpected,
-                    onProgress(count, etaSeconds) {
-                        updateProgressUI(count, etaSeconds, totalExpected);
+                    onCommentCount(resolvedCount) {
+                        totalExpected = resolvedCount;
+                        videoObject.statistics.commentCount = String(resolvedCount);
+                        videoObject.statistics.commentCountKnown = true;
+                        document.getElementById('commentInfo').innerHTML =
+                            `<span class="icon-comment"></span>&nbsp;${resolvedCount.toLocaleString()} comments`;
+                    },
+                    onProgress(count, etaSeconds, resolvedTotal) {
+                        updateProgressUI(count, etaSeconds, resolvedTotal ?? totalExpected);
                     },
                     onComplete({ stoppedEarly, totalIndexed, totalThreads }) {
                         document.getElementById('loadStatus').style.display = 'none';
@@ -1448,7 +2235,13 @@
                         document.title = 'YouTube Comment Viewer';
 
                         if (totalThreads === 0) {
-                            showNote(stoppedEarly ? 'Stopped early before any comments were loaded.' : 'This video does not have any comments.');
+                            showNote(
+                                stoppedEarly
+                                    ? 'Stopped early before any comments were loaded.'
+                                    : (target.type === 'post'
+                                        ? 'This post does not have any comments.'
+                                        : 'This video does not have any comments.')
+                            );
                             isLoadingLocal = false;
                             return;
                         }
@@ -1496,8 +2289,8 @@
             if (!containerEl || isLoadingLocal) {
                 return;
             }
-            const videoId = resolveCurrentVideoId();
-            if (!videoId) {
+            const target = resolveCurrentTarget();
+            if (!target) {
                 return;
             }
 
@@ -1511,7 +2304,7 @@
             btn.type = 'button';
             btn.className = 'btn btn-primary mt-2';
             btn.textContent = labelText;
-            btn.addEventListener('click', () => startLocalLoad(videoId));
+            btn.addEventListener('click', () => startLocalLoad(target));
 
             wrap.appendChild(btn);
             if (afterEl && afterEl.parentNode === containerEl) {
@@ -1552,25 +2345,26 @@
             if (!chooseLoad || !submitAll) {
                 return;
             }
-            if (chooseLoad.style.display === 'block' && isForceLocalComments()) {
+            if (chooseLoad.style.display === 'block' && (isForceLocalComments() || currentTarget?.type === 'post')) {
                 submitAll.textContent = 'Load all comments (via Companion)';
             }
         }
 
-        async function handleBypassedSubmit(inputVal) {
+        async function handleLocalMetaSubmit(inputVal, forcedTarget = null) {
             if (isFetchingMeta || isLoadingLocal) {
                 return;
             }
             const msgEl = document.getElementById('message');
-            const videoId = extractVideoId(inputVal);
-            if (!videoId) {
+            const target = forcedTarget || extractTarget(inputVal);
+            if (!target) {
                 if (msgEl) {
-                    msgEl.textContent = 'Invalid video link or ID.';
+                    msgEl.textContent = 'Invalid video or Community Post link or ID.';
                     msgEl.style.color = '#A00';
                 }
                 return;
             }
 
+            currentTarget = target;
             isFetchingMeta = true;
             prefetchedMeta = null;
             if (msgEl) {
@@ -1580,14 +2374,21 @@
 
             try {
                 currentOptions = readUserOptions();
-                const { videoObject, commentsDisabled } = await scraper.fetchVideoContext(videoId);
-                prefetchedMeta = { videoId, videoObject, commentsDisabled };
+                const { videoObject, commentsDisabled } = target.type === 'post'
+                    ? await scraper.fetchPostContext(target.id)
+                    : await scraper.fetchVideoContext(target.id);
+                prefetchedMeta = {
+                    targetType: target.type,
+                    targetId: target.id,
+                    videoObject,
+                    commentsDisabled,
+                };
                 currentVideoObj = videoObject;
 
                 if (msgEl) {
                     msgEl.textContent = '\u00A0';
                 }
-                renderVideoMetadata(videoObject, currentOptions, commentsDisabled);
+                renderMetadataForTarget(videoObject, currentOptions, commentsDisabled);
 
                 const chooseLoad = document.getElementById('chooseLoad');
                 const submitAll = document.getElementById('submitAll');
@@ -1605,43 +2406,52 @@
             }
         }
 
-        // Capture submitted video input before main.js clears #enterID
+        // Capture submitted video or Community Post input before main.js clears #enterID
         document.addEventListener('submit', (event) => {
             if (event.target && event.target.id === 'videoForm') {
                 const enterId = document.getElementById('enterID');
                 if (enterId && enterId.value.trim()) {
                     const submitted = enterId.value.trim();
                     lastSubmittedInput = submitted;
+                    const postId = extractPostId(submitted);
+                    currentTarget = postId
+                        ? { type: 'post', id: postId }
+                        : extractTarget(submitted);
                     localMode = false;
                     prefetchedMeta = null;
                     setLocalBadge(false);
                     removeFallbackButtons();
 
-                    if (isBypassServerInfo()) {
+                    if (postId) {
                         event.preventDefault();
                         event.stopPropagation();
                         enterId.value = '';
-                        handleBypassedSubmit(submitted);
+                        handleLocalMetaSubmit(submitted, { type: 'post', id: postId });
+                    } else if (isBypassServerInfo()) {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        enterId.value = '';
+                        handleLocalMetaSubmit(submitted);
                     }
                 }
             }
         }, true);
 
-        // Capture-phase interception for Load All (when forced), Sort, Show More, Page Size, and Replies
+        // Capture-phase interception for Load All (posts or forced local), Sort, Show More, Page Size, and Replies
         document.addEventListener('click', (event) => {
             const targetEl = event.target instanceof Element ? event.target : null;
             if (!targetEl) {
                 return;
             }
 
-            if (targetEl.closest('#submitAll') && isForceLocalComments() && !isLoadingLocal) {
-                const videoId = resolveCurrentVideoId();
-                if (videoId) {
+            if (targetEl.closest('#submitAll') && !isLoadingLocal) {
+                const target = resolveCurrentTarget();
+                if (target && (target.type === 'post' || isForceLocalComments())) {
                     event.preventDefault();
                     event.stopPropagation();
-                    startLocalLoad(videoId);
+                    startLocalLoad(target);
+                    return;
                 }
-                return;
             }
 
             if (!localMode) {
@@ -1708,6 +2518,13 @@
 
         checkBlockMessages();
         syncChooseLoadButton();
+
+        if (initialPostParam) {
+            const deepPostId = extractPostId(initialPostParam);
+            if (deepPostId) {
+                handleLocalMetaSubmit(initialPostParam, { type: 'post', id: deepPostId });
+            }
+        }
     }
 
     if (document.readyState === 'loading') {
