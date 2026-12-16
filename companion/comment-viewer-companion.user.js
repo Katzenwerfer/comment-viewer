@@ -1461,7 +1461,7 @@
 
                         renderLocalPage({ reset: true });
 
-                        let note = `Loaded locally via Companion (${totalIndexed.toLocaleString()} comments indexed; approximate dates & likes; graph and date filter unavailable).`;
+                        let note = `Loaded locally via Companion (${totalIndexed.toLocaleString()} comments indexed; approximate dates & likes; replies may not be sorted by date; graph and date filter unavailable).`;
                         if (stoppedEarly) {
                             note += ' Stopped early.';
                         }

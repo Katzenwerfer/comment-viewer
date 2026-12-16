@@ -32,6 +32,7 @@ To test against a local development server without modifying the script:
 Because local fallback scrapes YouTube's web InnerTube endpoints rather than YouTube Data API v3:
 - **Approximate dates:** YouTube returns relative strings (e.g., `"2 years ago"`, `"5 months ago (edited)"`) instead of exact timestamps. Consequently, the **date-range filter** and **statistics graph** are hidden in local mode.
 - **Approximate likes:** Popular comments display rounded counts (e.g., `~1.4K`), which are used for approximate `Likes` sorting.
+- **Reply order:** Replies are shown in the order YouTube returns them and may not be sorted chronologically by date.
 - **Slower pagination & early stop:** InnerTube returns ~20 top-level comments per request (vs. 100 on Data API v3). Use **Stop & view loaded comments** at any time during a large scrape to halt early and browse everything fetched so far.
 - **Linked comments (`?lc=`):** Highlighting a specific linked comment is skipped in local mode.
 - **In-memory only:** Locally loaded comments are held in memory for the current tab session and cleared on page reload.
