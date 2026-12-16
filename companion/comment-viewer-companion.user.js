@@ -268,6 +268,20 @@
         };
     }
 
+    function extractCompactCountFromText(raw) {
+        if (raw === null || raw === undefined) {
+            return { value: 0, text: '', approximate: false };
+        }
+        if (typeof raw === 'number') {
+            return parseCompactCount(raw);
+        }
+        const match = /(\d[\d,.]*(?:\s*[KMB])?)(?![a-z])/i.exec(String(raw));
+        if (!match) {
+            return { value: 0, text: '', approximate: false };
+        }
+        return parseCompactCount(match[1]);
+    }
+
     function extractRunsText(runsOrSimple) {
         if (!runsOrSimple) {
             return '';
@@ -740,25 +754,61 @@
             : `Community Post by ${authorName}`;
 
         const actionBtns = post.actionButtons?.commentActionButtonsRenderer;
-        const likeRaw = extractRunsText(post.voteCount)
-            || extractRunsText(actionBtns?.likeButton?.toggleButtonRenderer?.defaultText)
-            || actionBtns?.likeButton?.toggleButtonRenderer?.accessibility?.label
-            || '';
-        const likeParsed = parseCompactCount(likeRaw.replace(/[^0-9.,KMB]/gi, ''));
+        const likeCandidates = [
+            extractRunsText(post.voteCount),
+            extractRunsText(actionBtns?.likeButton?.toggleButtonRenderer?.defaultText),
+            actionBtns?.likeButton?.toggleButtonRenderer?.accessibility?.label,
+            actionBtns?.likeButton?.toggleButtonRenderer?.accessibilityData?.accessibilityData?.label,
+        ];
+        let likeParsed = { value: 0, text: '', approximate: false };
+        for (const cand of likeCandidates) {
+            const parsed = extractCompactCountFromText(cand);
+            if (parsed.value > 0) {
+                likeParsed = parsed;
+                break;
+            }
+        }
 
         const replyBtn = actionBtns?.replyButton?.buttonRenderer;
-        const commentRaw = extractRunsText(replyBtn?.text)
-            || replyBtn?.accessibilityData?.accessibilityData?.label
-            || '';
-        let commentParsed = parseCompactCount(commentRaw.replace(/[^0-9.,KMB]/gi, ''));
+        const replyVm = actionBtns?.replyButton?.buttonViewModel;
+        const commentCandidates = [
+            extractRunsText(replyBtn?.text),
+            replyBtn?.accessibility?.label,
+            replyBtn?.accessibilityData?.accessibilityData?.label,
+            replyVm?.title,
+            replyVm?.accessibilityText,
+        ];
+        let commentParsed = { value: 0, text: '', approximate: false };
+        for (const cand of commentCandidates) {
+            const parsed = extractCompactCountFromText(cand);
+            if (parsed.value > 0) {
+                commentParsed = parsed;
+                break;
+            }
+        }
         if (commentParsed.value === 0) {
             const headers = findAllByKey(ytInitialData, 'commentsHeaderRenderer');
             for (const header of headers) {
                 const countStr = extractRunsText(header?.countText) || extractRunsText(header?.commentsCount);
-                const parsed = parseCompactCount(countStr);
+                const parsed = extractCompactCountFromText(countStr);
                 if (parsed.value > 0) {
                     commentParsed = parsed;
                     break;
+                }
+            }
+        }
+        if (commentParsed.value === 0 && Array.isArray(ytInitialData?.engagementPanels)) {
+            for (const panel of ytInitialData.engagementPanels) {
+                const renderer = panel?.engagementPanelSectionListRenderer;
+                if (renderer?.panelIdentifier === 'engagement-panel-comments-section') {
+                    const countText = extractRunsText(
+                        renderer?.header?.engagementPanelTitleHeaderRenderer?.contextualInfo
+                    );
+                    const parsed = extractCompactCountFromText(countText);
+                    if (parsed.value > 0) {
+                        commentParsed = parsed;
+                        break;
+                    }
                 }
             }
         }
@@ -1055,7 +1105,7 @@
             return { addedCount, nextCont };
         }
 
-        async fetchAllComments({ totalExpected = 0, onProgress, onComplete, onError }) {
+        async fetchAllComments({ totalExpected = 0, onTotalKnown, onProgress, onComplete, onError }) {
             this._aborted = false;
             const startTime = Date.now();
 
@@ -1065,7 +1115,7 @@
                     return;
                 }
 
-                const { newestCont, initialResponse } = await this.resolveNewestContinuation(
+                const { newestCont, initialResponse, commentCount } = await this.resolveNewestContinuation(
                     this._initialContinuation,
                     this._commentEndpoint
                 );
@@ -1074,11 +1124,19 @@
                     return;
                 }
 
+                let effectiveExpected = totalExpected;
+                if (commentCount > 0 && effectiveExpected === 0) {
+                    effectiveExpected = commentCount;
+                    if (onTotalKnown) {
+                        onTotalKnown(commentCount);
+                    }
+                }
+
                 let nextCont = newestCont;
                 if (!nextCont && initialResponse) {
                     const firstParsed = this.parseCommentsResponse(initialResponse, this._commentEndpoint);
                     nextCont = firstParsed.nextCont;
-                    onProgress(this._indexedComments, null);
+                    onProgress(this._indexedComments, null, effectiveExpected);
                 }
 
                 while (nextCont && nextCont.token && !this._aborted) {
@@ -1093,11 +1151,11 @@
                     const elapsedSec = Math.max((Date.now() - startTime) / 1000, 0.1);
                     const cps = this._indexedComments / elapsedSec;
                     let etaSeconds = null;
-                    if (totalExpected > this._indexedComments && cps > 0) {
-                        etaSeconds = Math.max(0, Math.floor((totalExpected - this._indexedComments) / cps));
+                    if (effectiveExpected > this._indexedComments && cps > 0) {
+                        etaSeconds = Math.max(0, Math.floor((effectiveExpected - this._indexedComments) / cps));
                     }
 
-                    onProgress(this._indexedComments, etaSeconds);
+                    onProgress(this._indexedComments, etaSeconds, effectiveExpected);
 
                     if (nextCont && !this._aborted) {
                         await sleep(PAGE_DELAY_MS);
@@ -2085,13 +2143,21 @@
                     return;
                 }
 
-                const totalExpected = Number(videoObject.statistics.commentCount) || 0;
+                let totalExpected = Number(videoObject.statistics.commentCount) || 0;
                 const hadLinked = hasLinkedComment(lastSubmittedInput);
 
                 await scraper.fetchAllComments({
                     totalExpected,
-                    onProgress(count, etaSeconds) {
-                        updateProgressUI(count, etaSeconds, totalExpected);
+                    onTotalKnown(knownCount) {
+                        totalExpected = knownCount;
+                        videoObject.statistics.commentCount = String(knownCount);
+                        const commentInfoEl = document.getElementById('commentInfo');
+                        if (commentInfoEl) {
+                            commentInfoEl.innerHTML = `<span class="icon-comment"></span>&nbsp;${knownCount.toLocaleString()} comments`;
+                        }
+                    },
+                    onProgress(count, etaSeconds, effectiveTotal) {
+                        updateProgressUI(count, etaSeconds, effectiveTotal ?? totalExpected);
                     },
                     onComplete({ stoppedEarly, totalIndexed, totalThreads }) {
                         document.getElementById('loadStatus').style.display = 'none';
