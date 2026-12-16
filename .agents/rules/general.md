@@ -10,6 +10,7 @@ trigger: always_on
 
 ## Git & Runtime Artifacts
 - Match the repository's commit message style: short, lowercase, imperative subjects (e.g., `add ...`, `fix ...`). Never push unless explicitly requested.
+- When merging feature branches, always use `--no-ff` (no fast-forward) to preserve branch history.
 - Never commit runtime or build artifacts: `config.json`, `*.sqlite*`, `logs/`, `debug.txt`, or `dist/` (all gitignored).
 
 ## Verification
