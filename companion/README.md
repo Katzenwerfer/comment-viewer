@@ -6,7 +6,10 @@ A self-contained companion userscript (`comment-viewer-companion.user.js`) for [
 
 1. **Passive by default:** Normal video loads continue through `commentviewer.com` and its server cache untouched.
 2. **Automatic fallback detection:** When the server rejects a video due to comment limits or daily YouTube API quota exhaustion, the userscript injects a **Load comments locally (via Companion)** button onto the page.
-3. **Direct browser loading:** Clicking the button scrapes YouTube's internal InnerTube endpoints (`/watch` and `/youtubei/v1/next`) directly from your browser via `GM_xmlhttpRequest` (bypassing CORS), and renders comments seamlessly inside the existing UI.
+3. **Optional forced local mode (Options box):** Two session-only checkboxes are added to the **Options** card on the home page:
+   - **Force local comments:** Lets the server fetch video metadata and comment count as usual, then switches the **Load all comments** button to **Load all comments (via Companion)** so comments load locally instead of from the server.
+   - **Also bypass server for video info** *(enabled when **Force local comments** is checked)*: Skips the server completely on submit, scraping video metadata locally before showing **Load all comments (via Companion)**.
+4. **Direct browser loading:** Local loads scrape YouTube's internal InnerTube endpoints (`/watch` and `/youtubei/v1/next`) directly from your browser via `GM_xmlhttpRequest` (bypassing CORS), and render comments seamlessly inside the existing UI.
 
 ## Installation
 

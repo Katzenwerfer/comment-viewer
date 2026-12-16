@@ -543,6 +543,10 @@
             if (!ytInitialData) {
                 throw new Error('Could not parse YouTube watch page metadata.');
             }
+            if (!playerResponse?.videoDetails?.videoId) {
+                const reason = playerResponse?.playabilityStatus?.reason || 'Video not found or unavailable.';
+                throw new Error(reason);
+            }
 
             this._apiKey = ytcfg.INNERTUBE_API_KEY || null;
             const cfgContext = ytcfg.INNERTUBE_CONTEXT || {};
@@ -948,6 +952,13 @@
             .cv-fallback-wrap {
                 margin-top: 0.75rem;
             }
+            .cv-sub-option {
+                margin-left: 1.25rem;
+            }
+            .cv-sub-option .custom-control-input:disabled ~ .custom-control-label {
+                opacity: 0.55;
+                cursor: not-allowed;
+            }
             #cv-stop-local-load {
                 display: none;
             }
@@ -978,6 +989,8 @@
         const scraper = new LocalScraper();
         let localMode = false;
         let isLoadingLocal = false;
+        let isFetchingMeta = false;
+        let prefetchedMeta = null;
         let lastSubmittedInput = new URLSearchParams(globalThis.location.search).get('v') || '';
         let currentSort = 'dateOldest';
         let pageSize = Number(document.getElementById('pageSizeSelect')?.value) || 25;
@@ -986,6 +999,69 @@
         let currentVideoObj = null;
         let storedReplies = {};
         let displayedReplies = new Set();
+
+        function injectOptionsCheckboxes() {
+            const noImgEl = document.getElementById('noImg');
+            const noImgGroup = noImgEl ? noImgEl.closest('.custom-control') : null;
+            const form = noImgGroup ? noImgGroup.parentElement : null;
+            if (!form || document.getElementById('cv-force-local-comments')) {
+                return;
+            }
+
+            const divider = document.createElement('hr');
+            divider.className = 'half-dark my-1';
+
+            const forceWrap = document.createElement('div');
+            forceWrap.className = 'custom-control custom-checkbox my-1';
+            const forceInput = document.createElement('input');
+            forceInput.type = 'checkbox';
+            forceInput.className = 'custom-control-input';
+            forceInput.id = 'cv-force-local-comments';
+            const forceLabel = document.createElement('label');
+            forceLabel.htmlFor = 'cv-force-local-comments';
+            forceLabel.className = 'custom-control-label';
+            forceLabel.textContent = 'Force local comments';
+            forceWrap.appendChild(forceInput);
+            forceWrap.appendChild(forceLabel);
+
+            const bypassWrap = document.createElement('div');
+            bypassWrap.className = 'custom-control custom-checkbox my-1 cv-sub-option';
+            const bypassInput = document.createElement('input');
+            bypassInput.type = 'checkbox';
+            bypassInput.className = 'custom-control-input';
+            bypassInput.id = 'cv-bypass-server-info';
+            bypassInput.disabled = true;
+            const bypassLabel = document.createElement('label');
+            bypassLabel.htmlFor = 'cv-bypass-server-info';
+            bypassLabel.className = 'custom-control-label';
+            bypassLabel.textContent = 'Also bypass server for video info';
+            bypassWrap.appendChild(bypassInput);
+            bypassWrap.appendChild(bypassLabel);
+
+            forceInput.addEventListener('change', () => {
+                if (forceInput.checked) {
+                    bypassInput.disabled = false;
+                } else {
+                    bypassInput.checked = false;
+                    bypassInput.disabled = true;
+                }
+            });
+
+            form.appendChild(divider);
+            form.appendChild(forceWrap);
+            form.appendChild(bypassWrap);
+        }
+
+        function isForceLocalComments() {
+            return Boolean(document.getElementById('cv-force-local-comments')?.checked);
+        }
+
+        function isBypassServerInfo() {
+            const force = isForceLocalComments();
+            return force && Boolean(document.getElementById('cv-bypass-server-info')?.checked);
+        }
+
+        injectOptionsCheckboxes();
 
         function readUserOptions() {
             const tzChecked = document.querySelector('input[name="timezone"]:checked');
@@ -1278,7 +1354,15 @@
             }
 
             try {
-                const { videoObject, commentsDisabled } = await scraper.fetchVideoContext(videoId);
+                let videoObject;
+                let commentsDisabled;
+                if (prefetchedMeta && prefetchedMeta.videoId === videoId) {
+                    videoObject = prefetchedMeta.videoObject;
+                    commentsDisabled = prefetchedMeta.commentsDisabled;
+                    prefetchedMeta = null;
+                } else {
+                    ({ videoObject, commentsDisabled } = await scraper.fetchVideoContext(videoId));
+                }
                 currentVideoObj = videoObject;
 
                 const videoColVisible = document.getElementById('videoColumn').style.display === 'block';
@@ -1410,21 +1494,99 @@
             }
         }
 
+        function syncChooseLoadButton() {
+            const chooseLoad = document.getElementById('chooseLoad');
+            const submitAll = document.getElementById('submitAll');
+            if (!chooseLoad || !submitAll) {
+                return;
+            }
+            if (chooseLoad.style.display === 'block' && isForceLocalComments()) {
+                submitAll.textContent = 'Load all comments (via Companion)';
+            }
+        }
+
+        async function handleBypassedSubmit(inputVal) {
+            if (isFetchingMeta || isLoadingLocal) {
+                return;
+            }
+            const msgEl = document.getElementById('message');
+            const videoId = extractVideoId(inputVal);
+            if (!videoId) {
+                if (msgEl) {
+                    msgEl.textContent = 'Invalid video link or ID.';
+                    msgEl.style.color = '#A00';
+                }
+                return;
+            }
+
+            isFetchingMeta = true;
+            prefetchedMeta = null;
+            if (msgEl) {
+                msgEl.textContent = 'Working...';
+                msgEl.style.color = '#666';
+            }
+
+            try {
+                currentOptions = readUserOptions();
+                const { videoObject, commentsDisabled } = await scraper.fetchVideoContext(videoId);
+                prefetchedMeta = { videoId, videoObject, commentsDisabled };
+                currentVideoObj = videoObject;
+
+                if (msgEl) {
+                    msgEl.textContent = '\u00A0';
+                }
+                renderVideoMetadata(videoObject, currentOptions, commentsDisabled);
+
+                const chooseLoad = document.getElementById('chooseLoad');
+                const submitAll = document.getElementById('submitAll');
+                if (!commentsDisabled && chooseLoad && submitAll) {
+                    submitAll.textContent = 'Load all comments (via Companion)';
+                    chooseLoad.style.display = 'block';
+                }
+            } catch (err) {
+                if (msgEl) {
+                    msgEl.textContent = `Local companion error: ${err.message || String(err)}`;
+                    msgEl.style.color = '#A00';
+                }
+            } finally {
+                isFetchingMeta = false;
+            }
+        }
+
         // Capture submitted video input before main.js clears #enterID
         document.addEventListener('submit', (event) => {
             if (event.target && event.target.id === 'videoForm') {
                 const enterId = document.getElementById('enterID');
                 if (enterId && enterId.value.trim()) {
-                    lastSubmittedInput = enterId.value.trim();
+                    const submitted = enterId.value.trim();
+                    lastSubmittedInput = submitted;
                     localMode = false;
+                    prefetchedMeta = null;
                     setLocalBadge(false);
                     removeFallbackButtons();
+
+                    if (isBypassServerInfo()) {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        enterId.value = '';
+                        handleBypassedSubmit(submitted);
+                    }
                 }
             }
         }, true);
 
-        // Capture-phase interception for Sort, Show More, Page Size, and Replies when in local mode
+        // Capture-phase interception for Load All (when forced), Sort, Show More, Page Size, and Replies
         document.addEventListener('click', (event) => {
+            if (event.target.closest('#submitAll') && isForceLocalComments() && !isLoadingLocal) {
+                const videoId = resolveCurrentVideoId();
+                if (videoId) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    startLocalLoad(videoId);
+                }
+                return;
+            }
+
             if (!localMode) {
                 return;
             }
@@ -1470,17 +1632,25 @@
             }
         }, true);
 
-        const observer = new MutationObserver(() => checkBlockMessages());
+        const observer = new MutationObserver(() => {
+            checkBlockMessages();
+            syncChooseLoadButton();
+        });
         const limitMsgEl = document.getElementById('limitMessage');
         const msgEl = document.getElementById('message');
+        const chooseLoadEl = document.getElementById('chooseLoad');
         if (limitMsgEl) {
             observer.observe(limitMsgEl, { childList: true, characterData: true, subtree: true });
         }
         if (msgEl) {
             observer.observe(msgEl, { childList: true, characterData: true, subtree: true });
         }
+        if (chooseLoadEl) {
+            observer.observe(chooseLoadEl, { attributes: true, attributeFilter: ['style'] });
+        }
 
         checkBlockMessages();
+        syncChooseLoadButton();
     }
 
     if (document.readyState === 'loading') {
