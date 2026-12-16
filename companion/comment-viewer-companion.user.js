@@ -417,7 +417,7 @@
             : `https://i.ytimg.com/vi/${videoId}/mqdefault.jpg`;
 
         let liveBroadcastContent = 'none';
-        if (details.isLive || details.isLiveContent && micro.liveBroadcastDetails?.isLiveNow) {
+        if (details.isLive || (details.isLiveContent && micro.liveBroadcastDetails?.isLiveNow)) {
             liveBroadcastContent = 'live';
         } else if (details.isUpcoming) {
             liveBroadcastContent = 'upcoming';
@@ -852,8 +852,640 @@
         }
     }
 
-    // Exported internals placeholder for upcoming UI layer
-    void LocalScraper;
-    void extractVideoId;
-    void hasLinkedComment;
+    function parseDurationMSS(timeSeconds) {
+        const safe = Math.max(0, Math.floor(timeSeconds));
+        const minutes = Math.floor(safe / 60);
+        const seconds = safe % 60;
+        return `${minutes}:${seconds < 10 ? '0' : ''}${seconds}`;
+    }
+
+    function parseDurationHMMSS(timeSeconds) {
+        const safe = Math.max(0, Math.floor(timeSeconds));
+        const hours = Math.floor(safe / 3600);
+        const minutes = Math.floor(safe / 60) % 60;
+        const seconds = safe % 60;
+        return `${hours}:${minutes < 10 ? '0' : ''}${minutes}:${seconds < 10 ? '0' : ''}${seconds}`;
+    }
+
+    function formatIsoTimestamp(iso, timezone) {
+        const date = new Date(iso);
+        if (isNaN(date.getTime())) {
+            return '<span class="gray">(No date)</span>';
+        }
+        if (timezone === 'utc') {
+            return date.toISOString().substring(0, 19).replace('T', ' ');
+        }
+        return date.toLocaleString();
+    }
+
+    function renderCommentHtml(item, number, options, uploaderId, videoId, isReply = false) {
+        const contentClass = isReply
+            ? (options.showImg ? 'replyContent' : 'replyContentFull')
+            : (options.showImg ? 'commentContent' : 'commentContentFull');
+
+        const safeId = escapeHtml(item.id);
+        const safeVideoId = escapeHtml(videoId);
+        const safeChannelId = escapeHtml(item.authorChannelId);
+        const channelUrl = `https://www.youtube.com/channel/${safeChannelId}`;
+        const totalReplyCount = Number(item.totalReplyCount) || 0;
+
+        let replySegment = '';
+        if (totalReplyCount > 0 && !isReply) {
+            replySegment = `
+                <div id="replies-${safeId}" class="commentRepliesDiv">
+                    <div class="repliesExpanderCollapsed">
+                        <button id="getReplies-${safeId}" class="showHideButton btn btn-link font-weight-bold p-0" type="button">
+                            &#x25BC; Load ${totalReplyCount.toLocaleString()} replies
+                        </button>
+                    </div>
+                    <div id="repliesEE-${safeId}" class="repliesExpanderExpanded"></div>
+                </div>
+            `;
+        }
+
+        const likeSegment = item.likeCountText
+            ? `<div class="commentFooter"><span class="icon-thumbs-up"></span> ${escapeHtml(item.likeCountText)}</div>`
+            : '<div class="commentFooter"></div>';
+
+        const numSegment = number > 0
+            ? `<span class="num"><a href="https://www.youtube.com/watch?v=${safeVideoId}&lc=${safeId}" class="noColor">#${number}</a></span>`
+            : '';
+
+        let authorClass = 'authorName';
+        let opSegment = '';
+        if (item.authorChannelId && uploaderId && item.authorChannelId === uploaderId) {
+            opSegment = ' class="authorNameCreator"';
+            authorClass = 'authorNameOp';
+        }
+
+        const pfpSegment = options.showImg
+            ? `<a class="channelPfpLink" href="${channelUrl}"><img class="pfp" src="${escapeHtml(item.authorProfileImageUrl)}"></a>`
+            : '';
+
+        const timeString = item.publishedAtText || '<span class="gray">(No date)</span>';
+
+        return `${pfpSegment}<div class="${contentClass}">
+            <div class="commentHeader">
+                <span dir="auto"${opSegment}><a href="${channelUrl}" class="${authorClass}">${item.authorDisplayName}</a></span>
+                <span>|</span>
+                <span class="timeStamp">
+                    <a href="https://www.youtube.com/watch?v=${safeVideoId}&lc=${safeId}" class="noColor">${timeString}</a>
+                </span>
+                ${numSegment}
+            </div>
+            <div class="commentText" dir="auto">${item.textDisplay}</div>
+            ${likeSegment}${replySegment}
+        </div>`;
+    }
+
+    function injectStyles() {
+        if (document.getElementById('cv-companion-styles')) {
+            return;
+        }
+        const style = document.createElement('style');
+        style.id = 'cv-companion-styles';
+        style.textContent = `
+            .cv-fallback-wrap {
+                margin-top: 0.75rem;
+            }
+            #cv-stop-local-load {
+                display: none;
+            }
+            .cv-local-badge {
+                font-size: 0.75rem;
+                font-weight: 400;
+                text-transform: none;
+                opacity: 0.85;
+                margin-left: 0.5rem;
+                padding: 2px 8px;
+                border-radius: 10px;
+                border: 1px solid var(--border-color, rgba(0, 0, 0, 0.25));
+                background-color: var(--dark-6, rgba(0, 0, 0, 0.06));
+                color: var(--text-color, inherit);
+                vertical-align: middle;
+            }
+        `;
+        document.head.appendChild(style);
+    }
+
+    function initDomBridge() {
+        if (!document.getElementById('videoForm') || !document.getElementById('commentsSection')) {
+            return;
+        }
+
+        injectStyles();
+
+        const scraper = new LocalScraper();
+        let localMode = false;
+        let isLoadingLocal = false;
+        let lastSubmittedInput = new URLSearchParams(globalThis.location.search).get('v') || '';
+        let currentSort = 'dateOldest';
+        let pageSize = Number(document.getElementById('pageSizeSelect')?.value) || 25;
+        let commentNum = 0;
+        let currentOptions = { timezone: 'local', showImg: true };
+        let currentVideoObj = null;
+        let storedReplies = {};
+        let displayedReplies = new Set();
+
+        function readUserOptions() {
+            const tzChecked = document.querySelector('input[name="timezone"]:checked');
+            const noImg = document.getElementById('noImg');
+            return {
+                timezone: tzChecked ? tzChecked.value : 'local',
+                showImg: !(noImg && noImg.checked),
+            };
+        }
+
+        function resolveCurrentVideoId() {
+            const fromInput = extractVideoId(lastSubmittedInput);
+            if (fromInput) {
+                return fromInput;
+            }
+            const titleLink = document.getElementById('videoTitle');
+            if (titleLink && titleLink.href) {
+                return extractVideoId(titleLink.href);
+            }
+            return null;
+        }
+
+        function removeFallbackButtons() {
+            document.querySelectorAll('.cv-fallback-wrap').forEach((el) => el.remove());
+        }
+
+        function setLocalBadge(visible) {
+            const header = document.querySelector('#commentsCol h5.head');
+            if (!header) {
+                return;
+            }
+            let badge = header.querySelector('.cv-local-badge');
+            if (visible) {
+                if (!badge) {
+                    badge = document.createElement('span');
+                    badge.className = 'cv-local-badge';
+                    badge.textContent = 'Loaded locally · approximate dates & likes';
+                    header.appendChild(badge);
+                }
+            } else if (badge) {
+                badge.remove();
+            }
+        }
+
+        function ensureStopButton() {
+            const cardBody = document.querySelector('#loadStatus .card-body');
+            if (!cardBody) {
+                return null;
+            }
+            let btn = document.getElementById('cv-stop-local-load');
+            if (!btn) {
+                btn = document.createElement('button');
+                btn.id = 'cv-stop-local-load';
+                btn.type = 'button';
+                btn.className = 'btn btn-primary mt-2';
+                btn.textContent = 'Stop & view loaded comments';
+                btn.addEventListener('click', () => {
+                    btn.disabled = true;
+                    btn.textContent = 'Stopping...';
+                    scraper.stop();
+                });
+                cardBody.appendChild(btn);
+            }
+            return btn;
+        }
+
+        function renderVideoMetadata(videoObj, options, commentsDisabled) {
+            document.getElementById('intro').style.display = 'none';
+            const thumbCol = document.getElementById('thumbCol');
+            const thumb = document.getElementById('thumb');
+            if (options.showImg) {
+                thumb.src = videoObj.snippet.thumbnails.medium.url;
+                thumbCol.style.display = '';
+            } else {
+                thumbCol.style.display = 'none';
+            }
+
+            const titleEl = document.getElementById('videoTitle');
+            titleEl.textContent = videoObj.snippet.title;
+            titleEl.href = `https://www.youtube.com/watch?v=${videoObj.id}`;
+
+            const uploaderEl = document.getElementById('uploader');
+            uploaderEl.textContent = videoObj.snippet.channelTitle;
+            uploaderEl.href = `https://www.youtube.com/channel/${videoObj.snippet.channelId}`;
+
+            let ratingsSec = '';
+            if (typeof videoObj.statistics.likeCount === 'undefined') {
+                ratingsSec = '<span class="icon-thumbs-up"></span> <span class="gray">Ratings have been hidden.</span>';
+            } else {
+                ratingsSec = `<span class="icon-thumbs-up"></span> ~${Number(videoObj.statistics.likeCount).toLocaleString()}`;
+            }
+            document.getElementById('ratings').innerHTML = ratingsSec;
+
+            const liveState = videoObj.snippet.liveBroadcastContent;
+            const viewCount = Number(videoObj.statistics.viewCount) || 0;
+            let viewcountSec = '<span class="icon-eye"></span> ';
+            let timestampSec = `<b><span class="icon-calendar"></span> Published:</b> ${formatIsoTimestamp(videoObj.snippet.publishedAt, options.timezone)}`;
+
+            if (liveState === 'live' && videoObj.liveStreamingDetails) {
+                const startTime = new Date(videoObj.liveStreamingDetails.actualStartTime);
+                const duration = Math.floor((Date.now() - startTime.getTime()) / 1000);
+                viewcountSec += `<span class="red">${viewCount.toLocaleString()} watching now</span>`;
+                timestampSec += `<br><span class="icon-clock"></span> <b>Stream start time:</b> ${formatIsoTimestamp(startTime.toISOString(), options.timezone)} (Elapsed: ${parseDurationHMMSS(duration)})`;
+            } else if (liveState === 'upcoming' && videoObj.liveStreamingDetails) {
+                viewcountSec += '<span class="red">Upcoming live stream</span>';
+                timestampSec += `<br><span class="icon-clock"></span> <b>Scheduled start time:</b> ${formatIsoTimestamp(videoObj.liveStreamingDetails.scheduledStartTime, options.timezone)}`;
+            } else {
+                viewcountSec += `${viewCount.toLocaleString()} views`;
+            }
+
+            document.getElementById('viewcount').innerHTML = viewcountSec;
+            document.getElementById('vidTimestamp').innerHTML = timestampSec;
+
+            const commentCount = Number(videoObj.statistics.commentCount) || 0;
+            document.getElementById('commentInfo').innerHTML = commentsDisabled
+                ? '<span class="icon-comment"></span>&nbsp;<span class="gray">Comments are disabled.</span>'
+                : `<span class="icon-comment"></span>&nbsp;${commentCount > 0 ? commentCount.toLocaleString() : 'Unknown'} comments`;
+
+            document.getElementById('info').style.display = 'block';
+            document.getElementById('videoColumn').style.display = 'block';
+        }
+
+        function updateProgressUI(count, etaSeconds, totalExpected) {
+            const progressGreen = document.getElementById('progressGreen');
+            const loadPercentage = document.getElementById('loadPercentage');
+            const loadEta = document.getElementById('loadEta');
+            const loadCount = document.getElementById('loadCount');
+
+            if (totalExpected > 0) {
+                const precision = Math.max(0, Math.floor(Math.log10(totalExpected)) - 3);
+                const pct = `${Math.min(100, (count / totalExpected) * 100).toFixed(precision)}%`;
+                progressGreen.style.width = pct;
+                progressGreen.setAttribute('aria-valuenow', pct);
+                loadPercentage.textContent = pct;
+                document.title = `${pct} complete | YouTube Comment Viewer`;
+                loadEta.textContent = etaSeconds !== null ? `~${parseDurationMSS(etaSeconds)} remaining` : '';
+                loadCount.textContent = `(${count.toLocaleString()} / ${totalExpected.toLocaleString()} comments indexed)`;
+            } else {
+                progressGreen.style.width = '0%';
+                loadPercentage.textContent = 'Loading...';
+                loadEta.textContent = '';
+                loadCount.textContent = `(${count.toLocaleString()} comments indexed)`;
+                document.title = `${count.toLocaleString()} comments | YouTube Comment Viewer`;
+            }
+        }
+
+        function showNote(htmlText) {
+            document.getElementById('noteColumn').style.display = 'block';
+            document.getElementById('limitMessage').innerHTML = htmlText;
+        }
+
+        function renderLocalPage({ reset }) {
+            const offset = reset ? 0 : commentNum;
+            const result = scraper.queryComments({
+                sort: currentSort,
+                offset,
+                pageSize,
+            });
+
+            const commentsSection = document.getElementById('commentsSection');
+            if (result.reset) {
+                commentNum = 0;
+                storedReplies = {};
+                displayedReplies = new Set();
+                commentsSection.textContent = '';
+                document.getElementById('subCount').textContent = result.subCount.toLocaleString();
+                document.getElementById('totalCount').textContent = result.totalCount.toLocaleString();
+                document.getElementById('resetGroup').style.display = 'none';
+            }
+
+            const paddingX = currentOptions.showImg ? '2' : '3';
+            let addHtml = '';
+            for (const item of result.items) {
+                commentNum++;
+                addHtml += `<li class="list-group-item comment py-2 px-${paddingX}">`
+                    + renderCommentHtml(
+                        item,
+                        commentNum,
+                        currentOptions,
+                        currentVideoObj.snippet.channelId,
+                        currentVideoObj.id,
+                        false
+                    )
+                    + '</li>';
+            }
+            commentsSection.insertAdjacentHTML('beforeend', addHtml);
+
+            document.getElementById('showMoreDiv').style.display = result.showMore ? 'block' : 'none';
+            const showMoreBtn = document.getElementById('showMoreBtn');
+            showMoreBtn.textContent = 'Show more comments...';
+            showMoreBtn.disabled = false;
+        }
+
+        function populateLocalReplies(commentId) {
+            const replies = storedReplies[commentId] || [];
+            let html = '';
+            for (let i = 0; i < replies.length; i++) {
+                html += '<div class="mt-2">'
+                    + renderCommentHtml(
+                        replies[i],
+                        i + 1,
+                        currentOptions,
+                        currentVideoObj.snippet.channelId,
+                        currentVideoObj.id,
+                        true
+                    )
+                    + '</div>';
+            }
+            document.getElementById(`repliesEE-${commentId}`).innerHTML = html;
+            displayedReplies.add(commentId);
+            const btn = document.getElementById(`getReplies-${commentId}`);
+            if (btn) {
+                btn.textContent = `\u25B2 Hide ${replies.length} replies`;
+                btn.disabled = false;
+            }
+        }
+
+        async function handleLocalRepliesButton(button) {
+            const commentId = button.id.substring(11);
+            if (storedReplies[commentId]) {
+                const container = document.getElementById(`repliesEE-${commentId}`);
+                if (displayedReplies.has(commentId)) {
+                    container.style.display = 'none';
+                    button.textContent = `\u25BC Show ${storedReplies[commentId].length} replies`;
+                    displayedReplies.delete(commentId);
+                } else {
+                    container.style.display = 'block';
+                    button.textContent = `\u25B2 Hide ${storedReplies[commentId].length} replies`;
+                    displayedReplies.add(commentId);
+                }
+                return;
+            }
+
+            button.disabled = true;
+            button.textContent = 'Loading...';
+            try {
+                const replies = await scraper.fetchReplies(commentId);
+                storedReplies[commentId] = replies;
+                populateLocalReplies(commentId);
+            } catch (err) {
+                button.disabled = false;
+                button.textContent = 'Failed to load replies (retry)';
+                console.error('[Companion] Reply fetch error:', err);
+            }
+        }
+
+        async function startLocalLoad(videoId) {
+            if (isLoadingLocal) {
+                return;
+            }
+            isLoadingLocal = true;
+            localMode = true;
+            currentOptions = readUserOptions();
+            currentSort = 'dateOldest';
+            pageSize = Number(document.getElementById('pageSizeSelect')?.value) || 25;
+            commentNum = 0;
+
+            removeFallbackButtons();
+            document.getElementById('chooseLoad').style.display = 'none';
+            document.getElementById('linkedColumn').style.display = 'none';
+            document.getElementById('filter').style.display = 'none';
+            document.getElementById('statsColumn').style.display = 'none';
+            document.getElementById('showMoreDiv').style.display = 'none';
+            document.getElementById('commentsCol').style.display = 'none';
+            document.getElementById('sortLoaded').style.display = 'none';
+            document.getElementById('commentsSection').textContent = '';
+            document.getElementById('noteColumn').style.display = 'none';
+            document.getElementById('limitMessage').textContent = '';
+
+            document.querySelectorAll('.sendSort').forEach((btn) => {
+                btn.disabled = btn.id === 'b_dateOldest';
+            });
+
+            document.getElementById('loadPercentage').textContent = 'Initializing...';
+            document.getElementById('loadEta').textContent = '';
+            document.getElementById('loadCount').textContent = '--';
+            document.getElementById('progressGreen').style.width = '0%';
+            document.getElementById('loadStatus').style.display = 'block';
+
+            const stopBtn = ensureStopButton();
+            if (stopBtn) {
+                stopBtn.disabled = false;
+                stopBtn.textContent = 'Stop & view loaded comments';
+                stopBtn.style.display = 'inline-block';
+            }
+
+            const msgEl = document.getElementById('message');
+            if (msgEl) {
+                msgEl.textContent = '\u00A0';
+            }
+
+            try {
+                const { videoObject, commentsDisabled } = await scraper.fetchVideoContext(videoId);
+                currentVideoObj = videoObject;
+
+                const videoColVisible = document.getElementById('videoColumn').style.display === 'block';
+                if (!videoColVisible) {
+                    renderVideoMetadata(videoObject, currentOptions, commentsDisabled);
+                }
+
+                if (commentsDisabled) {
+                    document.getElementById('loadStatus').style.display = 'none';
+                    if (stopBtn) {
+                        stopBtn.style.display = 'none';
+                    }
+                    showNote('Comments are disabled on this video.');
+                    isLoadingLocal = false;
+                    return;
+                }
+
+                const totalExpected = Number(videoObject.statistics.commentCount) || 0;
+                const hadLinked = hasLinkedComment(lastSubmittedInput);
+
+                await scraper.fetchAllComments({
+                    totalExpected,
+                    onProgress(count, etaSeconds) {
+                        updateProgressUI(count, etaSeconds, totalExpected);
+                    },
+                    onComplete({ stoppedEarly, totalIndexed, totalThreads }) {
+                        document.getElementById('loadStatus').style.display = 'none';
+                        if (stopBtn) {
+                            stopBtn.style.display = 'none';
+                        }
+                        document.title = 'YouTube Comment Viewer';
+
+                        if (totalThreads === 0) {
+                            showNote(stoppedEarly ? 'Stopped early before any comments were loaded.' : 'This video does not have any comments.');
+                            isLoadingLocal = false;
+                            return;
+                        }
+
+                        document.getElementById('commentsCol').style.display = 'block';
+                        document.getElementById('sortLoaded').style.display = 'block';
+                        document.getElementById('filter').style.display = 'none';
+                        document.getElementById('statsColumn').style.display = 'none';
+                        setLocalBadge(true);
+
+                        renderLocalPage({ reset: true });
+
+                        let note = `Loaded locally via Companion (${totalIndexed.toLocaleString()} comments indexed; approximate dates & likes; graph and date filter unavailable).`;
+                        if (stoppedEarly) {
+                            note += ' Stopped early.';
+                        }
+                        if (hadLinked) {
+                            note += ' Linked comment (?lc=) highlighting is not supported in local mode.';
+                        }
+                        showNote(escapeHtml(note));
+                        isLoadingLocal = false;
+                    },
+                    onError(err) {
+                        document.getElementById('loadStatus').style.display = 'none';
+                        if (stopBtn) {
+                            stopBtn.style.display = 'none';
+                        }
+                        document.title = 'YouTube Comment Viewer';
+                        showNote(`Local companion error: ${escapeHtml(err.message || String(err))}`);
+                        isLoadingLocal = false;
+                    },
+                });
+            } catch (err) {
+                document.getElementById('loadStatus').style.display = 'none';
+                if (stopBtn) {
+                    stopBtn.style.display = 'none';
+                }
+                document.title = 'YouTube Comment Viewer';
+                showNote(`Local companion error: ${escapeHtml(err.message || String(err))}`);
+                isLoadingLocal = false;
+            }
+        }
+
+        function injectFallbackButton(containerEl, afterEl, labelText) {
+            if (!containerEl || isLoadingLocal) {
+                return;
+            }
+            const videoId = resolveCurrentVideoId();
+            if (!videoId) {
+                return;
+            }
+
+            removeFallbackButtons();
+
+            const wrap = document.createElement('div');
+            wrap.className = 'cv-fallback-wrap';
+
+            const btn = document.createElement('button');
+            btn.id = 'cv-load-local-btn';
+            btn.type = 'button';
+            btn.className = 'btn btn-primary mt-2';
+            btn.textContent = labelText;
+            btn.addEventListener('click', () => startLocalLoad(videoId));
+
+            wrap.appendChild(btn);
+            if (afterEl && afterEl.parentNode === containerEl) {
+                afterEl.insertAdjacentElement('afterend', wrap);
+            } else {
+                containerEl.appendChild(wrap);
+            }
+        }
+
+        function checkBlockMessages() {
+            if (localMode || isLoadingLocal) {
+                return;
+            }
+
+            const limitMsg = document.getElementById('limitMessage');
+            const limitText = limitMsg ? limitMsg.textContent : '';
+            if (
+                limitText.includes('are not currently supported') ||
+                limitText.includes('disabled for the rest') ||
+                limitText.includes('Quota exceeded.')
+            ) {
+                const noteBody = document.querySelector('#noteColumn .card-body');
+                injectFallbackButton(noteBody, limitMsg, 'Load comments locally (via Companion)');
+                return;
+            }
+
+            const msgEl = document.getElementById('message');
+            const msgText = msgEl ? msgEl.textContent : '';
+            if (msgText.includes('Quota exceeded.')) {
+                const enterVideo = document.getElementById('enterVideo');
+                injectFallbackButton(enterVideo, msgEl, 'Load video & comments locally (via Companion)');
+            }
+        }
+
+        // Capture submitted video input before main.js clears #enterID
+        document.addEventListener('submit', (event) => {
+            if (event.target && event.target.id === 'videoForm') {
+                const enterId = document.getElementById('enterID');
+                if (enterId && enterId.value.trim()) {
+                    lastSubmittedInput = enterId.value.trim();
+                    localMode = false;
+                    setLocalBadge(false);
+                    removeFallbackButtons();
+                }
+            }
+        }, true);
+
+        // Capture-phase interception for Sort, Show More, Page Size, and Replies when in local mode
+        document.addEventListener('click', (event) => {
+            if (!localMode) {
+                return;
+            }
+
+            const sortBtn = event.target.closest('#sortLoaded .sendSort');
+            if (sortBtn) {
+                event.preventDefault();
+                event.stopPropagation();
+                document.querySelectorAll('#sortLoaded .sendSort').forEach((btn) => {
+                    btn.disabled = btn.id === sortBtn.id;
+                });
+                currentSort = sortBtn.id.substring(2);
+                renderLocalPage({ reset: true });
+                return;
+            }
+
+            if (event.target.closest('#showMoreBtn')) {
+                event.preventDefault();
+                event.stopPropagation();
+                const btn = document.getElementById('showMoreBtn');
+                btn.disabled = true;
+                btn.textContent = 'Loading...';
+                renderLocalPage({ reset: false });
+                return;
+            }
+
+            const replyBtn = event.target.closest('#commentsSection .showHideButton');
+            if (replyBtn) {
+                event.preventDefault();
+                event.stopPropagation();
+                handleLocalRepliesButton(replyBtn);
+            }
+        }, true);
+
+        document.addEventListener('change', (event) => {
+            if (!localMode) {
+                return;
+            }
+            if (event.target && event.target.id === 'pageSizeSelect') {
+                event.stopPropagation();
+                pageSize = Number(event.target.value) || 25;
+                renderLocalPage({ reset: true });
+            }
+        }, true);
+
+        const observer = new MutationObserver(() => checkBlockMessages());
+        const limitMsgEl = document.getElementById('limitMessage');
+        const msgEl = document.getElementById('message');
+        if (limitMsgEl) {
+            observer.observe(limitMsgEl, { childList: true, characterData: true, subtree: true });
+        }
+        if (msgEl) {
+            observer.observe(msgEl, { childList: true, characterData: true, subtree: true });
+        }
+
+        checkBlockMessages();
+    }
+
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', initDomBridge);
+    } else {
+        initDomBridge();
+    }
 })();
