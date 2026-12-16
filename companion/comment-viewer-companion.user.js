@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name        YouTube Comment Viewer Companion
 // @namespace   https://github.com/sameerdash2/comment-viewer
-// @version     1.0.0
-// @description Fallback client-side YouTube comment loader for commentviewer.com when server limits or quota are hit.
+// @version     1.1.0
+// @description Fallback client-side YouTube video & Community Post comment loader for commentviewer.com.
 // @match       https://commentviewer.com/*
 // @grant       GM_xmlhttpRequest
 // @connect     www.youtube.com
@@ -1264,15 +1264,18 @@
         return date.toLocaleString();
     }
 
-    function renderCommentHtml(item, number, options, uploaderId, videoId, isReply = false) {
+    function renderCommentHtml(item, number, options, uploaderId, targetId, isReply = false, targetType = 'video') {
         const contentClass = isReply
             ? (options.showImg ? 'replyContent' : 'replyContentFull')
             : (options.showImg ? 'commentContent' : 'commentContentFull');
 
         const safeId = escapeHtml(item.id);
-        const safeVideoId = escapeHtml(videoId);
+        const safeTargetId = escapeHtml(targetId);
         const safeChannelId = escapeHtml(item.authorChannelId);
         const channelUrl = `https://www.youtube.com/channel/${safeChannelId}`;
+        const permalink = targetType === 'post'
+            ? `https://www.youtube.com/post/${safeTargetId}?lc=${safeId}`
+            : `https://www.youtube.com/watch?v=${safeTargetId}&lc=${safeId}`;
         const totalReplyCount = Number(item.totalReplyCount) || 0;
 
         let replySegment = '';
@@ -1294,7 +1297,7 @@
             : '<div class="commentFooter"></div>';
 
         const numSegment = number > 0
-            ? `<span class="num"><a href="https://www.youtube.com/watch?v=${safeVideoId}&lc=${safeId}" class="noColor">#${number}</a></span>`
+            ? `<span class="num"><a href="${permalink}" class="noColor">#${number}</a></span>`
             : '';
 
         let authorClass = 'authorName';
@@ -1315,7 +1318,7 @@
                 <span dir="auto"${opSegment}><a href="${channelUrl}" class="${authorClass}">${item.authorDisplayName}</a></span>
                 <span>|</span>
                 <span class="timeStamp">
-                    <a href="https://www.youtube.com/watch?v=${safeVideoId}&lc=${safeId}" class="noColor">${timeString}</a>
+                    <a href="${permalink}" class="noColor">${timeString}</a>
                 </span>
                 ${numSegment}
             </div>
@@ -1357,6 +1360,105 @@
                 color: var(--text-color, inherit);
                 vertical-align: middle;
             }
+            .cv-post-container {
+                margin-top: 0.75rem;
+                padding-top: 0.65rem;
+                border-top: 1px solid var(--border-color, rgba(0, 0, 0, 0.15));
+            }
+            .cv-post-body {
+                white-space: pre-wrap;
+                word-break: break-word;
+                line-height: 1.45;
+                font-size: 0.95rem;
+            }
+            .cv-post-body.cv-collapsed {
+                max-height: 8.7rem;
+                overflow: hidden;
+            }
+            .cv-post-toggle {
+                padding: 0;
+                margin-top: 0.25rem;
+                font-size: 0.85rem;
+                font-weight: 600;
+            }
+            .cv-post-attachments {
+                margin-top: 0.65rem;
+                display: flex;
+                flex-direction: column;
+                gap: 0.5rem;
+            }
+            .cv-post-images {
+                display: flex;
+                flex-wrap: wrap;
+                gap: 0.5rem;
+            }
+            .cv-post-img-link {
+                display: inline-block;
+                border-radius: 6px;
+                overflow: hidden;
+                border: 1px solid var(--border-color, rgba(0, 0, 0, 0.15));
+                background-color: var(--dark-6, rgba(0, 0, 0, 0.04));
+            }
+            .cv-post-img {
+                display: block;
+                max-width: 240px;
+                max-height: 220px;
+                object-fit: cover;
+            }
+            .cv-post-poll {
+                border: 1px solid var(--border-color, rgba(0, 0, 0, 0.15));
+                border-radius: 6px;
+                padding: 0.55rem 0.75rem;
+                background-color: var(--dark-6, rgba(0, 0, 0, 0.04));
+                max-width: 520px;
+            }
+            .cv-post-poll-option {
+                display: flex;
+                justify-content: space-between;
+                align-items: center;
+                gap: 0.75rem;
+                padding: 0.3rem 0.5rem;
+                margin-bottom: 0.3rem;
+                border: 1px solid var(--border-color, rgba(0, 0, 0, 0.12));
+                border-radius: 4px;
+                font-size: 0.9rem;
+            }
+            .cv-post-poll-option:last-of-type {
+                margin-bottom: 0;
+            }
+            .cv-post-poll-meta {
+                margin-top: 0.35rem;
+                font-size: 0.8rem;
+                opacity: 0.8;
+            }
+            .cv-post-embed {
+                display: flex;
+                align-items: center;
+                gap: 0.75rem;
+                padding: 0.5rem 0.65rem;
+                border: 1px solid var(--border-color, rgba(0, 0, 0, 0.15));
+                border-radius: 6px;
+                background-color: var(--dark-6, rgba(0, 0, 0, 0.04));
+                max-width: 560px;
+            }
+            .cv-post-embed-thumb {
+                width: 120px;
+                height: 68px;
+                object-fit: cover;
+                border-radius: 4px;
+                flex-shrink: 0;
+            }
+            .cv-post-shared {
+                padding: 0.6rem 0.75rem;
+                border-left: 3px solid var(--border-color, rgba(0, 0, 0, 0.25));
+                background-color: var(--dark-6, rgba(0, 0, 0, 0.04));
+                border-radius: 4px;
+            }
+            .cv-post-hidden-media {
+                font-size: 0.85rem;
+                opacity: 0.75;
+                font-style: italic;
+            }
         `;
         document.head.appendChild(style);
     }
@@ -1373,7 +1475,10 @@
         let isLoadingLocal = false;
         let isFetchingMeta = false;
         let prefetchedMeta = null;
-        let lastSubmittedInput = new URLSearchParams(globalThis.location.search).get('v') || '';
+        const initialUrlParams = new URLSearchParams(globalThis.location.search);
+        const initialPostParam = initialUrlParams.get('p') || initialUrlParams.get('lb') || '';
+        let lastSubmittedInput = initialPostParam || initialUrlParams.get('v') || '';
+        let currentTarget = extractTarget(lastSubmittedInput);
         let currentSort = 'dateOldest';
         let pageSize = Number(document.getElementById('pageSizeSelect')?.value) || 25;
         let commentNum = 0;
@@ -1381,6 +1486,12 @@
         let currentVideoObj = null;
         let storedReplies = {};
         let displayedReplies = new Set();
+
+        const enterIdInput = document.getElementById('enterID');
+        if (enterIdInput) {
+            enterIdInput.placeholder = 'Video, comment, or Community Post URL';
+            enterIdInput.setAttribute('aria-label', 'Video, comment, or Community Post URL');
+        }
 
         function injectOptionsCheckboxes() {
             const noImgEl = document.getElementById('noImg');
@@ -1454,17 +1565,110 @@
             };
         }
 
-        function resolveCurrentVideoId() {
+        function resolveCurrentTarget() {
+            if (currentTarget) {
+                return currentTarget;
+            }
             const fromInput = extractTarget(lastSubmittedInput);
-            if (fromInput && fromInput.type === 'video') {
-                return fromInput.id;
+            if (fromInput) {
+                return fromInput;
             }
             const titleLink = document.getElementById('videoTitle');
             if (titleLink && titleLink.href) {
-                const fromLink = extractTarget(titleLink.href);
-                return fromLink && fromLink.type === 'video' ? fromLink.id : null;
+                return extractTarget(titleLink.href);
             }
             return null;
+        }
+
+        function setVideoCardHeader(text) {
+            const head = document.querySelector('#videoColumn h5.head');
+            if (head) {
+                head.textContent = text;
+            }
+        }
+
+        function clearPostContainer() {
+            const existing = document.querySelector('#metadata .cv-post-container');
+            if (existing) {
+                existing.remove();
+            }
+        }
+
+        function buildAttachmentHtml(attachment, showImg) {
+            if (!attachment) {
+                return '';
+            }
+
+            if (attachment.type === 'images') {
+                const count = attachment.images.length;
+                if (!showImg) {
+                    return `<div class="cv-post-hidden-media">[${count} ${count === 1 ? 'image' : 'images'} hidden]</div>`;
+                }
+                const imgs = attachment.images
+                    .map((img) => {
+                        const safeUrl = escapeHtml(img.url);
+                        return `<a class="cv-post-img-link" href="${safeUrl}" target="_blank" rel="noopener noreferrer"><img class="cv-post-img" src="${safeUrl}" alt="Post image"></a>`;
+                    })
+                    .join('');
+                return `<div class="cv-post-images">${imgs}</div>`;
+            }
+
+            if (attachment.type === 'poll' || attachment.type === 'quiz') {
+                const rows = (attachment.choices || [])
+                    .map((choice) => {
+                        const mark = attachment.type === 'quiz' && choice.isCorrect ? ' &#x2713;' : '';
+                        const stat = choice.votePercentage
+                            ? `<span>${escapeHtml(choice.votePercentage)}</span>`
+                            : '';
+                        return `<div class="cv-post-poll-option"><span>${escapeHtml(choice.text)}${mark}</span>${stat}</div>`;
+                    })
+                    .join('');
+                const total = attachment.totalVotes
+                    ? `<div class="cv-post-poll-meta">${escapeHtml(attachment.totalVotes)}</div>`
+                    : '';
+                return `<div class="cv-post-poll">${rows}${total}</div>`;
+            }
+
+            if (attachment.type === 'video' && attachment.videoId) {
+                const safeUrl = `https://www.youtube.com/watch?v=${escapeHtml(attachment.videoId)}`;
+                const thumb = showImg && attachment.thumbnail
+                    ? `<img class="cv-post-embed-thumb" src="${escapeHtml(attachment.thumbnail)}" alt="Video thumbnail">`
+                    : '';
+                const metaParts = [attachment.channelName, attachment.lengthText].filter(Boolean).map(escapeHtml);
+                return `<div class="cv-post-embed">
+                    ${thumb}
+                    <div>
+                        <div><a href="${safeUrl}" target="_blank" rel="noopener noreferrer"><strong>${escapeHtml(attachment.title || attachment.videoId)}</strong></a></div>
+                        ${metaParts.length ? `<div class="cv-post-poll-meta">${metaParts.join(' · ')}</div>` : ''}
+                    </div>
+                </div>`;
+            }
+
+            if (attachment.type === 'playlist' && attachment.playlistId) {
+                const safeUrl = `https://www.youtube.com/playlist?list=${escapeHtml(attachment.playlistId)}`;
+                const thumb = showImg && attachment.thumbnail
+                    ? `<img class="cv-post-embed-thumb" src="${escapeHtml(attachment.thumbnail)}" alt="Playlist thumbnail">`
+                    : '';
+                return `<div class="cv-post-embed">
+                    ${thumb}
+                    <div>
+                        <div><a href="${safeUrl}" target="_blank" rel="noopener noreferrer"><strong>${escapeHtml(attachment.title || 'Playlist')}</strong></a></div>
+                        ${attachment.videoCountText ? `<div class="cv-post-poll-meta">${escapeHtml(attachment.videoCountText)}</div>` : ''}
+                    </div>
+                </div>`;
+            }
+
+            if (attachment.type === 'sharedPost') {
+                const author = attachment.authorUrl
+                    ? `<a href="${escapeHtml(attachment.authorUrl)}" target="_blank" rel="noopener noreferrer"><strong>${escapeHtml(attachment.authorName || 'Original author')}</strong></a>`
+                    : `<strong>${escapeHtml(attachment.authorName || 'Original author')}</strong>`;
+                const time = attachment.publishedTimeText ? ` <span class="gray">· ${escapeHtml(attachment.publishedTimeText)}</span>` : '';
+                const body = attachment.bodyText ? `<div class="cv-post-body mt-1">${formatTextAsHtml(attachment.bodyText)}</div>` : '';
+                const nested = attachment.nestedAttachment ? `<div class="mt-2">${buildAttachmentHtml(attachment.nestedAttachment, showImg)}</div>` : '';
+                return `<div class="cv-post-shared"><div>${author}${time}</div>${body}${nested}</div>`;
+            }
+
+            return '';
         }
 
         function removeFallbackButtons() {
@@ -1513,6 +1717,10 @@
 
         function renderVideoMetadata(videoObj, options, commentsDisabled) {
             document.getElementById('intro').style.display = 'none';
+            setVideoCardHeader('Video');
+            clearPostContainer();
+            document.getElementById('viewcount').style.display = '';
+
             const thumbCol = document.getElementById('thumbCol');
             const thumb = document.getElementById('thumb');
             if (options.showImg) {
@@ -1567,6 +1775,94 @@
             document.getElementById('videoColumn').style.display = 'block';
         }
 
+        function renderPostMetadata(postObj, options, commentsDisabled) {
+            document.getElementById('intro').style.display = 'none';
+            setVideoCardHeader('Community Post');
+            clearPostContainer();
+
+            document.getElementById('thumbCol').style.display = 'none';
+            const viewcountEl = document.getElementById('viewcount');
+            viewcountEl.style.display = 'none';
+            viewcountEl.textContent = '';
+
+            const titleEl = document.getElementById('videoTitle');
+            titleEl.textContent = postObj.snippet.title;
+            titleEl.href = `https://www.youtube.com/post/${postObj.id}`;
+
+            const uploaderEl = document.getElementById('uploader');
+            uploaderEl.textContent = postObj.snippet.channelTitle;
+            uploaderEl.href = postObj.snippet.channelUrl
+                || `https://www.youtube.com/channel/${postObj.snippet.channelId}`;
+
+            let ratingsSec = '<span class="icon-thumbs-up"></span> <span class="gray">Ratings unavailable.</span>';
+            if (postObj.statistics.likeCountText) {
+                ratingsSec = `<span class="icon-thumbs-up"></span> ${escapeHtml(postObj.statistics.likeCountText)}`;
+            } else if (typeof postObj.statistics.likeCount !== 'undefined') {
+                ratingsSec = `<span class="icon-thumbs-up"></span> ~${Number(postObj.statistics.likeCount).toLocaleString()}`;
+            }
+            document.getElementById('ratings').innerHTML = ratingsSec;
+
+            const postedText = postObj.snippet.publishedTimeText
+                ? escapeHtml(postObj.snippet.publishedTimeText)
+                : '<span class="gray">(No date)</span>';
+            document.getElementById('vidTimestamp').innerHTML = `<b><span class="icon-calendar"></span> Posted:</b> ${postedText}`;
+
+            const commentCount = Number(postObj.statistics.commentCount) || 0;
+            document.getElementById('commentInfo').innerHTML = commentsDisabled
+                ? '<span class="icon-comment"></span>&nbsp;<span class="gray">Comments are disabled.</span>'
+                : `<span class="icon-comment"></span>&nbsp;${commentCount > 0 ? `~${commentCount.toLocaleString()}` : 'Unknown'} comments`;
+
+            const metadataEl = document.getElementById('metadata');
+            const bodyText = postObj.postDetails?.bodyText || '';
+            const attachment = postObj.postDetails?.attachment || null;
+            const attachmentHtml = buildAttachmentHtml(attachment, options.showImg);
+
+            if (metadataEl && (bodyText || attachmentHtml)) {
+                const container = document.createElement('div');
+                container.className = 'cv-post-container';
+
+                if (bodyText) {
+                    const isLong = bodyText.length > 400 || bodyText.split(/\r?\n/).length > 6;
+                    const bodyDiv = document.createElement('div');
+                    bodyDiv.className = isLong ? 'cv-post-body cv-collapsed' : 'cv-post-body';
+                    bodyDiv.innerHTML = formatTextAsHtml(bodyText);
+                    container.appendChild(bodyDiv);
+
+                    if (isLong) {
+                        const toggleBtn = document.createElement('button');
+                        toggleBtn.type = 'button';
+                        toggleBtn.className = 'btn btn-link cv-post-toggle';
+                        toggleBtn.textContent = 'Show more';
+                        toggleBtn.addEventListener('click', () => {
+                            const collapsed = bodyDiv.classList.toggle('cv-collapsed');
+                            toggleBtn.textContent = collapsed ? 'Show more' : 'Show less';
+                        });
+                        container.appendChild(toggleBtn);
+                    }
+                }
+
+                if (attachmentHtml) {
+                    const attDiv = document.createElement('div');
+                    attDiv.className = 'cv-post-attachments';
+                    attDiv.innerHTML = attachmentHtml;
+                    container.appendChild(attDiv);
+                }
+
+                metadataEl.appendChild(container);
+            }
+
+            document.getElementById('info').style.display = 'block';
+            document.getElementById('videoColumn').style.display = 'block';
+        }
+
+        function renderMetadataForTarget(metaObj, options, commentsDisabled) {
+            if (metaObj?.kind === 'post') {
+                renderPostMetadata(metaObj, options, commentsDisabled);
+            } else {
+                renderVideoMetadata(metaObj, options, commentsDisabled);
+            }
+        }
+
         function updateProgressUI(count, etaSeconds, totalExpected) {
             const progressGreen = document.getElementById('progressGreen');
             const loadPercentage = document.getElementById('loadPercentage');
@@ -1616,6 +1912,7 @@
             }
 
             const paddingX = currentOptions.showImg ? '2' : '3';
+            const targetType = currentVideoObj?.kind === 'post' ? 'post' : 'video';
             let addHtml = '';
             for (const item of result.items) {
                 commentNum++;
@@ -1626,7 +1923,8 @@
                         currentOptions,
                         currentVideoObj.snippet.channelId,
                         currentVideoObj.id,
-                        false
+                        false,
+                        targetType
                     )
                     + '</li>';
             }
@@ -1640,6 +1938,7 @@
 
         function populateLocalReplies(commentId) {
             const replies = storedReplies[commentId] || [];
+            const targetType = currentVideoObj?.kind === 'post' ? 'post' : 'video';
             let html = '';
             for (let i = 0; i < replies.length; i++) {
                 html += '<div class="mt-2">'
@@ -1649,7 +1948,8 @@
                         currentOptions,
                         currentVideoObj.snippet.channelId,
                         currentVideoObj.id,
-                        true
+                        true,
+                        targetType
                     )
                     + '</div>';
             }
@@ -1703,10 +2003,14 @@
             }
         }
 
-        async function startLocalLoad(videoId) {
-            if (isLoadingLocal) {
+        async function startLocalLoad(targetInput) {
+            const target = typeof targetInput === 'string'
+                ? { type: 'video', id: targetInput }
+                : targetInput;
+            if (!target || !target.id || isLoadingLocal) {
                 return;
             }
+            currentTarget = target;
             isLoadingLocal = true;
             localMode = true;
             currentOptions = readUserOptions();
@@ -1751,18 +2055,24 @@
             try {
                 let videoObject;
                 let commentsDisabled;
-                if (prefetchedMeta && prefetchedMeta.videoId === videoId) {
+                if (
+                    prefetchedMeta &&
+                    prefetchedMeta.targetType === target.type &&
+                    prefetchedMeta.targetId === target.id
+                ) {
                     videoObject = prefetchedMeta.videoObject;
                     commentsDisabled = prefetchedMeta.commentsDisabled;
                     prefetchedMeta = null;
+                } else if (target.type === 'post') {
+                    ({ videoObject, commentsDisabled } = await scraper.fetchPostContext(target.id));
                 } else {
-                    ({ videoObject, commentsDisabled } = await scraper.fetchVideoContext(videoId));
+                    ({ videoObject, commentsDisabled } = await scraper.fetchVideoContext(target.id));
                 }
                 currentVideoObj = videoObject;
 
                 const videoColVisible = document.getElementById('videoColumn').style.display === 'block';
                 if (!videoColVisible) {
-                    renderVideoMetadata(videoObject, currentOptions, commentsDisabled);
+                    renderMetadataForTarget(videoObject, currentOptions, commentsDisabled);
                 }
 
                 if (commentsDisabled) {
@@ -1770,7 +2080,7 @@
                     if (stopBtn) {
                         stopBtn.style.display = 'none';
                     }
-                    showNote('Comments are disabled on this video.');
+                    showNote(target.type === 'post' ? 'Comments are disabled on this post.' : 'Comments are disabled on this video.');
                     isLoadingLocal = false;
                     return;
                 }
@@ -1791,7 +2101,13 @@
                         document.title = 'YouTube Comment Viewer';
 
                         if (totalThreads === 0) {
-                            showNote(stoppedEarly ? 'Stopped early before any comments were loaded.' : 'This video does not have any comments.');
+                            showNote(
+                                stoppedEarly
+                                    ? 'Stopped early before any comments were loaded.'
+                                    : (target.type === 'post'
+                                        ? 'This post does not have any comments.'
+                                        : 'This video does not have any comments.')
+                            );
                             isLoadingLocal = false;
                             return;
                         }
@@ -1839,8 +2155,8 @@
             if (!containerEl || isLoadingLocal) {
                 return;
             }
-            const videoId = resolveCurrentVideoId();
-            if (!videoId) {
+            const target = resolveCurrentTarget();
+            if (!target) {
                 return;
             }
 
@@ -1854,7 +2170,7 @@
             btn.type = 'button';
             btn.className = 'btn btn-primary mt-2';
             btn.textContent = labelText;
-            btn.addEventListener('click', () => startLocalLoad(videoId));
+            btn.addEventListener('click', () => startLocalLoad(target));
 
             wrap.appendChild(btn);
             if (afterEl && afterEl.parentNode === containerEl) {
@@ -1895,25 +2211,26 @@
             if (!chooseLoad || !submitAll) {
                 return;
             }
-            if (chooseLoad.style.display === 'block' && isForceLocalComments()) {
+            if (chooseLoad.style.display === 'block' && (isForceLocalComments() || currentTarget?.type === 'post')) {
                 submitAll.textContent = 'Load all comments (via Companion)';
             }
         }
 
-        async function handleBypassedSubmit(inputVal) {
+        async function handleLocalMetaSubmit(inputVal, forcedTarget = null) {
             if (isFetchingMeta || isLoadingLocal) {
                 return;
             }
             const msgEl = document.getElementById('message');
-            const videoId = extractVideoId(inputVal);
-            if (!videoId) {
+            const target = forcedTarget || extractTarget(inputVal);
+            if (!target) {
                 if (msgEl) {
-                    msgEl.textContent = 'Invalid video link or ID.';
+                    msgEl.textContent = 'Invalid video or Community Post link or ID.';
                     msgEl.style.color = '#A00';
                 }
                 return;
             }
 
+            currentTarget = target;
             isFetchingMeta = true;
             prefetchedMeta = null;
             if (msgEl) {
@@ -1923,14 +2240,21 @@
 
             try {
                 currentOptions = readUserOptions();
-                const { videoObject, commentsDisabled } = await scraper.fetchVideoContext(videoId);
-                prefetchedMeta = { videoId, videoObject, commentsDisabled };
+                const { videoObject, commentsDisabled } = target.type === 'post'
+                    ? await scraper.fetchPostContext(target.id)
+                    : await scraper.fetchVideoContext(target.id);
+                prefetchedMeta = {
+                    targetType: target.type,
+                    targetId: target.id,
+                    videoObject,
+                    commentsDisabled,
+                };
                 currentVideoObj = videoObject;
 
                 if (msgEl) {
                     msgEl.textContent = '\u00A0';
                 }
-                renderVideoMetadata(videoObject, currentOptions, commentsDisabled);
+                renderMetadataForTarget(videoObject, currentOptions, commentsDisabled);
 
                 const chooseLoad = document.getElementById('chooseLoad');
                 const submitAll = document.getElementById('submitAll');
@@ -1948,43 +2272,52 @@
             }
         }
 
-        // Capture submitted video input before main.js clears #enterID
+        // Capture submitted video or Community Post input before main.js clears #enterID
         document.addEventListener('submit', (event) => {
             if (event.target && event.target.id === 'videoForm') {
                 const enterId = document.getElementById('enterID');
                 if (enterId && enterId.value.trim()) {
                     const submitted = enterId.value.trim();
                     lastSubmittedInput = submitted;
+                    const postId = extractPostId(submitted);
+                    currentTarget = postId
+                        ? { type: 'post', id: postId }
+                        : extractTarget(submitted);
                     localMode = false;
                     prefetchedMeta = null;
                     setLocalBadge(false);
                     removeFallbackButtons();
 
-                    if (isBypassServerInfo()) {
+                    if (postId) {
                         event.preventDefault();
                         event.stopPropagation();
                         enterId.value = '';
-                        handleBypassedSubmit(submitted);
+                        handleLocalMetaSubmit(submitted, { type: 'post', id: postId });
+                    } else if (isBypassServerInfo()) {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        enterId.value = '';
+                        handleLocalMetaSubmit(submitted);
                     }
                 }
             }
         }, true);
 
-        // Capture-phase interception for Load All (when forced), Sort, Show More, Page Size, and Replies
+        // Capture-phase interception for Load All (posts or forced local), Sort, Show More, Page Size, and Replies
         document.addEventListener('click', (event) => {
             const targetEl = event.target instanceof Element ? event.target : null;
             if (!targetEl) {
                 return;
             }
 
-            if (targetEl.closest('#submitAll') && isForceLocalComments() && !isLoadingLocal) {
-                const videoId = resolveCurrentVideoId();
-                if (videoId) {
+            if (targetEl.closest('#submitAll') && !isLoadingLocal) {
+                const target = resolveCurrentTarget();
+                if (target && (target.type === 'post' || isForceLocalComments())) {
                     event.preventDefault();
                     event.stopPropagation();
-                    startLocalLoad(videoId);
+                    startLocalLoad(target);
+                    return;
                 }
-                return;
             }
 
             if (!localMode) {
@@ -2051,6 +2384,13 @@
 
         checkBlockMessages();
         syncChooseLoadButton();
+
+        if (initialPostParam) {
+            const deepPostId = extractPostId(initialPostParam);
+            if (deepPostId) {
+                handleLocalMetaSubmit(initialPostParam, { type: 'post', id: deepPostId });
+            }
+        }
     }
 
     if (document.readyState === 'loading') {
