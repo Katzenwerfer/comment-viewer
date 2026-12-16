@@ -275,7 +275,7 @@
         if (typeof raw === 'number') {
             return parseCompactCount(raw);
         }
-        const match = /(\d[\d,.]*(?:\s*[KMB])?)(?![a-z])/i.exec(String(raw));
+        const match = /(\d[\d,.]*\s*[KMB]?)\b/i.exec(String(raw));
         if (!match) {
             return { value: 0, text: '', approximate: false };
         }
@@ -754,60 +754,52 @@
             : `Community Post by ${authorName}`;
 
         const actionBtns = post.actionButtons?.commentActionButtonsRenderer;
-        const likeCandidates = [
-            extractRunsText(post.voteCount),
-            extractRunsText(actionBtns?.likeButton?.toggleButtonRenderer?.defaultText),
-            actionBtns?.likeButton?.toggleButtonRenderer?.accessibility?.label,
-            actionBtns?.likeButton?.toggleButtonRenderer?.accessibilityData?.accessibilityData?.label,
-        ];
-        let likeParsed = { value: 0, text: '', approximate: false };
-        for (const cand of likeCandidates) {
-            const parsed = extractCompactCountFromText(cand);
-            if (parsed.value > 0) {
-                likeParsed = parsed;
-                break;
-            }
-        }
+        const likeRaw = extractRunsText(post.voteCount)
+            || extractRunsText(actionBtns?.likeButton?.toggleButtonRenderer?.defaultText)
+            || actionBtns?.likeButton?.toggleButtonRenderer?.accessibility?.label
+            || '';
+        const likeParsed = extractCompactCountFromText(likeRaw);
 
         const replyBtn = actionBtns?.replyButton?.buttonRenderer;
         const replyVm = actionBtns?.replyButton?.buttonViewModel;
-        const commentCandidates = [
-            extractRunsText(replyBtn?.text),
-            replyBtn?.accessibility?.label,
-            replyBtn?.accessibilityData?.accessibilityData?.label,
-            replyVm?.title,
-            replyVm?.accessibilityText,
-        ];
-        let commentParsed = { value: 0, text: '', approximate: false };
-        for (const cand of commentCandidates) {
-            const parsed = extractCompactCountFromText(cand);
-            if (parsed.value > 0) {
-                commentParsed = parsed;
-                break;
-            }
-        }
-        if (commentParsed.value === 0) {
+        const commentRaw = extractRunsText(replyBtn?.text)
+            || replyBtn?.accessibility?.label
+            || replyBtn?.accessibilityData?.accessibilityData?.label
+            || replyVm?.title
+            || replyVm?.accessibilityText
+            || '';
+        let commentParsed = extractCompactCountFromText(commentRaw);
+        let commentCountKnown = commentParsed.value > 0;
+
+        if (!commentCountKnown) {
             const headers = findAllByKey(ytInitialData, 'commentsHeaderRenderer');
             for (const header of headers) {
                 const countStr = extractRunsText(header?.countText) || extractRunsText(header?.commentsCount);
-                const parsed = extractCompactCountFromText(countStr);
-                if (parsed.value > 0) {
-                    commentParsed = parsed;
-                    break;
+                if (countStr) {
+                    const parsed = extractCompactCountFromText(countStr);
+                    if (parsed.value > 0 || /^\s*0\b/.test(countStr)) {
+                        commentParsed = parsed;
+                        commentCountKnown = true;
+                        break;
+                    }
                 }
             }
         }
-        if (commentParsed.value === 0 && Array.isArray(ytInitialData?.engagementPanels)) {
+
+        if (!commentCountKnown && Array.isArray(ytInitialData?.engagementPanels)) {
             for (const panel of ytInitialData.engagementPanels) {
                 const renderer = panel?.engagementPanelSectionListRenderer;
                 if (renderer?.panelIdentifier === 'engagement-panel-comments-section') {
                     const countText = extractRunsText(
                         renderer?.header?.engagementPanelTitleHeaderRenderer?.contextualInfo
                     );
-                    const parsed = extractCompactCountFromText(countText);
-                    if (parsed.value > 0) {
-                        commentParsed = parsed;
-                        break;
+                    if (countText) {
+                        const parsed = extractCompactCountFromText(countText);
+                        if (parsed.value > 0 || /^\s*0\b/.test(countText)) {
+                            commentParsed = parsed;
+                            commentCountKnown = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -849,6 +841,7 @@
                 likeCountText: likeParsed.text,
                 commentCount: String(commentParsed.value),
                 commentCountText: commentParsed.text,
+                commentCountKnown,
             },
             postDetails: {
                 bodyText,
@@ -876,6 +869,7 @@
             this._seqCounter = 0;
             this._indexedComments = 0;
             this._aborted = false;
+            this._prefetchedNewest = null;
             this._sortedCache = {};
             this._sortedCacheCount = -1;
         }
@@ -970,6 +964,22 @@
             this._commentEndpoint = initialCont?.endpoint || 'browse';
             this._commentsDisabled = !this._initialContinuation;
 
+            if (!postObject.statistics.commentCountKnown && this._initialContinuation) {
+                try {
+                    const resolved = await this.resolveNewestContinuation(this._initialContinuation, this._commentEndpoint);
+                    if (resolved && !this._aborted) {
+                        this._prefetchedNewest = resolved;
+                        if (resolved.commentCount !== null) {
+                            postObject.statistics.commentCount = String(resolved.commentCount);
+                            postObject.statistics.commentCountText = resolved.commentCountText || resolved.commentCount.toLocaleString();
+                            postObject.statistics.commentCountKnown = true;
+                        }
+                    }
+                } catch {
+                    // Leave comment count unknown if initial probe fails; full fetch will retry
+                }
+            }
+
             return {
                 videoObject: postObject,
                 commentsDisabled: this._commentsDisabled,
@@ -1021,17 +1031,21 @@
         async resolveNewestContinuation(initialToken, initialEndpoint = this._commentEndpoint) {
             const firstResponse = await this.postInnerTube(initialToken, { endpoint: initialEndpoint });
             if (!firstResponse) {
-                return { newestCont: null, initialResponse: null, commentCount: null };
+                return { newestCont: null, initialResponse: null, commentCount: null, commentCountText: '' };
             }
 
             let commentCount = null;
+            let commentCountText = '';
             const headers = findAllByKey(firstResponse, 'commentsHeaderRenderer');
             for (const header of headers) {
                 const countStr = extractRunsText(header?.countText) || extractRunsText(header?.commentsCount);
-                const parsed = parseCompactCount(countStr);
-                if (parsed.value > 0) {
-                    commentCount = parsed.value;
-                    break;
+                if (countStr) {
+                    const parsed = extractCompactCountFromText(countStr);
+                    if (parsed.value > 0 || /^\s*0\b/.test(countStr)) {
+                        commentCount = parsed.value;
+                        commentCountText = parsed.text || (parsed.value === 0 ? '0' : parsed.value.toLocaleString());
+                        break;
+                    }
                 }
             }
 
@@ -1042,12 +1056,12 @@
                     const newestItem = items.find((it) => /newest/i.test(it?.title || '')) || items[1];
                     const newestCont = extractContinuationFromEndpointObj(newestItem?.serviceEndpoint, initialEndpoint);
                     if (newestCont) {
-                        return { newestCont, initialResponse: firstResponse, commentCount };
+                        return { newestCont, initialResponse: firstResponse, commentCount, commentCountText };
                     }
                 }
             }
 
-            return { newestCont: null, initialResponse: firstResponse, commentCount };
+            return { newestCont: null, initialResponse: firstResponse, commentCount, commentCountText };
         }
 
         parseCommentsResponse(data, defaultEndpoint = this._commentEndpoint) {
@@ -1105,9 +1119,10 @@
             return { addedCount, nextCont };
         }
 
-        async fetchAllComments({ totalExpected = 0, onTotalKnown, onProgress, onComplete, onError }) {
+        async fetchAllComments({ totalExpected = 0, onCommentCount, onProgress, onComplete, onError }) {
             this._aborted = false;
             const startTime = Date.now();
+            let expectedTotal = totalExpected;
 
             try {
                 if (!this._initialContinuation) {
@@ -1115,20 +1130,22 @@
                     return;
                 }
 
-                const { newestCont, initialResponse, commentCount } = await this.resolveNewestContinuation(
-                    this._initialContinuation,
-                    this._commentEndpoint
-                );
+                const prefetched = this._prefetchedNewest;
+                this._prefetchedNewest = null;
+                const { newestCont, initialResponse, commentCount } = prefetched
+                    || await this.resolveNewestContinuation(
+                        this._initialContinuation,
+                        this._commentEndpoint
+                    );
                 if (this._aborted) {
                     onComplete({ stoppedEarly: true, totalIndexed: this._indexedComments, totalThreads: this._comments.length });
                     return;
                 }
 
-                let effectiveExpected = totalExpected;
-                if (commentCount > 0 && effectiveExpected === 0) {
-                    effectiveExpected = commentCount;
-                    if (onTotalKnown) {
-                        onTotalKnown(commentCount);
+                if (commentCount !== null && expectedTotal === 0) {
+                    expectedTotal = commentCount;
+                    if (typeof onCommentCount === 'function') {
+                        onCommentCount(commentCount);
                     }
                 }
 
@@ -1136,7 +1153,7 @@
                 if (!nextCont && initialResponse) {
                     const firstParsed = this.parseCommentsResponse(initialResponse, this._commentEndpoint);
                     nextCont = firstParsed.nextCont;
-                    onProgress(this._indexedComments, null, effectiveExpected);
+                    onProgress(this._indexedComments, null, expectedTotal);
                 }
 
                 while (nextCont && nextCont.token && !this._aborted) {
@@ -1151,11 +1168,11 @@
                     const elapsedSec = Math.max((Date.now() - startTime) / 1000, 0.1);
                     const cps = this._indexedComments / elapsedSec;
                     let etaSeconds = null;
-                    if (effectiveExpected > this._indexedComments && cps > 0) {
-                        etaSeconds = Math.max(0, Math.floor((effectiveExpected - this._indexedComments) / cps));
+                    if (expectedTotal > this._indexedComments && cps > 0) {
+                        etaSeconds = Math.max(0, Math.floor((expectedTotal - this._indexedComments) / cps));
                     }
 
-                    onProgress(this._indexedComments, etaSeconds, effectiveExpected);
+                    onProgress(this._indexedComments, etaSeconds, expectedTotal);
 
                     if (nextCont && !this._aborted) {
                         await sleep(PAGE_DELAY_MS);
@@ -1866,9 +1883,11 @@
             document.getElementById('vidTimestamp').innerHTML = `<b><span class="icon-calendar"></span> Posted:</b> ${postedText}`;
 
             const commentCount = Number(postObj.statistics.commentCount) || 0;
+            const commentKnown = Boolean(postObj.statistics.commentCountKnown) || commentCount > 0;
+            const commentLabel = postObj.statistics.commentCountText || commentCount.toLocaleString();
             document.getElementById('commentInfo').innerHTML = commentsDisabled
                 ? '<span class="icon-comment"></span>&nbsp;<span class="gray">Comments are disabled.</span>'
-                : `<span class="icon-comment"></span>&nbsp;${commentCount > 0 ? `~${commentCount.toLocaleString()}` : 'Unknown'} comments`;
+                : `<span class="icon-comment"></span>&nbsp;${commentKnown ? escapeHtml(commentLabel) : 'Unknown'} comments`;
 
             const metadataEl = document.getElementById('metadata');
             const bodyText = postObj.postDetails?.bodyText || '';
@@ -2148,16 +2167,15 @@
 
                 await scraper.fetchAllComments({
                     totalExpected,
-                    onTotalKnown(knownCount) {
-                        totalExpected = knownCount;
-                        videoObject.statistics.commentCount = String(knownCount);
-                        const commentInfoEl = document.getElementById('commentInfo');
-                        if (commentInfoEl) {
-                            commentInfoEl.innerHTML = `<span class="icon-comment"></span>&nbsp;${knownCount.toLocaleString()} comments`;
-                        }
+                    onCommentCount(resolvedCount) {
+                        totalExpected = resolvedCount;
+                        videoObject.statistics.commentCount = String(resolvedCount);
+                        videoObject.statistics.commentCountKnown = true;
+                        document.getElementById('commentInfo').innerHTML =
+                            `<span class="icon-comment"></span>&nbsp;${resolvedCount.toLocaleString()} comments`;
                     },
-                    onProgress(count, etaSeconds, effectiveTotal) {
-                        updateProgressUI(count, etaSeconds, effectiveTotal ?? totalExpected);
+                    onProgress(count, etaSeconds, resolvedTotal) {
+                        updateProgressUI(count, etaSeconds, resolvedTotal ?? totalExpected);
                     },
                     onComplete({ stoppedEarly, totalIndexed, totalThreads }) {
                         document.getElementById('loadStatus').style.display = 'none';
