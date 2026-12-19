@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name        YouTube Comment Viewer Companion
 // @namespace   https://github.com/sameerdash2/comment-viewer
-// @version     1.1.0
+// @version     1.2.0
 // @description Fallback client-side YouTube video & Community Post comment loader for commentviewer.com.
 // @match       https://commentviewer.com/*
 // @grant       GM_xmlhttpRequest
@@ -1493,6 +1493,28 @@
 
         const timeString = item.publishedAtText || '<span class="gray">(No date)</span>';
 
+        const textSegment = item.textDisplay || !item.imageAttachment
+            ? `<div class="commentText" dir="auto">${item.textDisplay}</div>`
+            : '';
+
+        let mediaSegment = '';
+        if (item.imageAttachment) {
+            if (!item.imageAttachment.url) {
+                const unavailable = escapeHtml(item.imageAttachment.unavailableText || 'GIF unavailable');
+                mediaSegment = `<div class="cv-comment-media-placeholder">[${unavailable}]</div>`;
+            } else if (!options.showImg) {
+                mediaSegment = '<div class="cv-comment-media-placeholder">[GIF hidden]</div>';
+            } else {
+                const safeUrl = escapeHtml(item.imageAttachment.url);
+                const safeAlt = escapeHtml(item.imageAttachment.alt || 'Comment GIF');
+                mediaSegment = `<div class="cv-comment-media">
+                    <a class="cv-comment-gif-link" href="${safeUrl}" target="_blank" rel="noopener noreferrer">
+                        <img class="cv-comment-gif" src="${safeUrl}" alt="${safeAlt}" loading="lazy">
+                    </a>
+                </div>`;
+            }
+        }
+
         return `${pfpSegment}<div class="${contentClass}">
             <div class="commentHeader">
                 <span dir="auto"${opSegment}><a href="${channelUrl}" class="${authorClass}">${item.authorDisplayName}</a></span>
@@ -1502,7 +1524,7 @@
                 </span>
                 ${numSegment}
             </div>
-            <div class="commentText" dir="auto">${item.textDisplay}</div>
+            ${textSegment}${mediaSegment}
             ${likeSegment}${replySegment}
         </div>`;
     }
@@ -1635,6 +1657,31 @@
                 border-radius: 4px;
             }
             .cv-post-hidden-media {
+                font-size: 0.85rem;
+                opacity: 0.75;
+                font-style: italic;
+            }
+            .cv-comment-media {
+                margin-top: 0.4rem;
+            }
+            .cv-comment-gif-link {
+                display: inline-block;
+                border-radius: 8px;
+                overflow: hidden;
+                border: 1px solid var(--border-color, rgba(0, 0, 0, 0.15));
+                background-color: var(--dark-6, rgba(0, 0, 0, 0.04));
+                line-height: 0;
+            }
+            .cv-comment-gif {
+                display: block;
+                max-width: 240px;
+                max-height: 220px;
+                width: auto;
+                height: auto;
+                object-fit: contain;
+            }
+            .cv-comment-media-placeholder {
+                margin-top: 0.35rem;
                 font-size: 0.85rem;
                 opacity: 0.75;
                 font-style: italic;
