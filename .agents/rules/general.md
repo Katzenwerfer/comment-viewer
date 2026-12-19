@@ -11,6 +11,7 @@ trigger: always_on
 ## Git & Runtime Artifacts
 - Match the repository's commit message style: short, lowercase, imperative subjects (e.g., `add ...`, `fix ...`). Never push unless explicitly requested.
 - When merging feature branches, always use `--no-ff` (no fast-forward) to preserve branch history.
+- After merging a feature branch into `companion-userscript`, delete the merged feature branch locally (`git branch -d <branch>`) and on `origin` if pushed (`git push origin --delete <branch>`). Never delete `companion-userscript` (the main fork branch), `docs`, or `master`.
 - Never commit runtime or build artifacts: `config.json`, `*.sqlite*`, `logs/`, `debug.txt`, or `dist/` (all gitignored).
 
 ## Verification
