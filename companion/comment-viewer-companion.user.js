@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name        YouTube Comment Viewer Companion
 // @namespace   https://github.com/sameerdash2/comment-viewer
-// @version     1.1.0
+// @version     1.2.0
 // @description Fallback client-side YouTube video & Community Post comment loader for commentviewer.com.
 // @match       https://commentviewer.com/*
 // @grant       GM_xmlhttpRequest
@@ -472,23 +472,76 @@
     }
 
     function buildEntityMap(response) {
-        const map = new Map();
+        const comments = new Map();
+        const surfaces = new Map();
         const mutations = response?.frameworkUpdates?.entityBatchUpdate?.mutations;
         if (!Array.isArray(mutations)) {
-            return map;
+            return { comments, surfaces };
         }
         for (const mutation of mutations) {
-            if (mutation?.entityKey && mutation?.payload?.commentEntityPayload) {
-                map.set(mutation.entityKey, mutation.payload.commentEntityPayload);
+            if (!mutation?.entityKey || !mutation?.payload) {
+                continue;
+            }
+            if (mutation.payload.commentEntityPayload) {
+                comments.set(mutation.entityKey, mutation.payload.commentEntityPayload);
+            } else if (mutation.payload.commentSurfaceEntityPayload) {
+                surfaces.set(mutation.entityKey, mutation.payload.commentSurfaceEntityPayload);
             }
         }
-        return map;
+        return { comments, surfaces };
+    }
+
+    function pickBestHttpsSourceUrl(sources) {
+        if (!Array.isArray(sources) || sources.length === 0) {
+            return null;
+        }
+        let bestUrl = null;
+        let bestArea = -1;
+        for (const src of sources) {
+            const url = typeof src?.url === 'string' ? src.url : '';
+            if (!/^https:\/\//i.test(url)) {
+                continue;
+            }
+            const width = Number(src.width) || 0;
+            const height = Number(src.height) || 0;
+            const area = width * height;
+            if (area >= bestArea) {
+                bestArea = area;
+                bestUrl = url;
+            }
+        }
+        return bestUrl;
+    }
+
+    function extractCommentImageAttachment(surface, entity) {
+        const vm = surface?.imageAttachmentViewModel?.commentImageAttachmentViewModel;
+        if (vm && typeof vm === 'object') {
+            const url = pickBestHttpsSourceUrl(vm.image?.sources);
+            const alt = vm.rendererContext?.accessibilityContext?.label || 'Comment GIF';
+            const unavailableText = vm.unavailableText || 'GIF unavailable';
+            return { url, alt, unavailableText };
+        }
+
+        const fallbackSources = entity?.attachment?.imageAttachmentPayload?.sources;
+        if (Array.isArray(fallbackSources)) {
+            const url = pickBestHttpsSourceUrl(fallbackSources);
+            if (url) {
+                return { url, alt: 'Comment GIF', unavailableText: 'GIF unavailable' };
+            }
+        }
+
+        return null;
     }
 
     function parseCommentFromModelOrRenderer(viewModel, legacyRenderer, entityMap, isReply) {
         if (viewModel) {
-            const entity = entityMap.get(viewModel.commentKey);
+            const commentsMap = entityMap?.comments instanceof Map ? entityMap.comments : entityMap;
+            const surfacesMap = entityMap?.surfaces instanceof Map ? entityMap.surfaces : null;
+            const entity = commentsMap instanceof Map ? commentsMap.get(viewModel.commentKey) : null;
             if (entity) {
+                const surface = surfacesMap && viewModel.commentSurfaceKey
+                    ? surfacesMap.get(viewModel.commentSurfaceKey)
+                    : null;
                 const props = entity.properties || {};
                 const author = entity.author || {};
                 const toolbar = entity.toolbar || {};
@@ -499,6 +552,7 @@
                 return {
                     id: props.commentId || viewModel.commentId || '',
                     textDisplay: formatTextAsHtml(rawText),
+                    imageAttachment: extractCommentImageAttachment(surface, entity),
                     authorDisplayName: escapeHtml(author.displayName || ''),
                     authorProfileImageUrl: author.avatarThumbnailUrl || '',
                     authorChannelId: author.channelId || '',
@@ -524,6 +578,7 @@
             return {
                 id: legacyRenderer.commentId || '',
                 textDisplay: formatTextAsHtml(extractRunsText(legacyRenderer.contentText)),
+                imageAttachment: null,
                 authorDisplayName: escapeHtml(extractRunsText(legacyRenderer.authorText)),
                 authorProfileImageUrl: avatarUrl,
                 authorChannelId: legacyRenderer.authorEndpoint?.browseEndpoint?.browseId || '',
@@ -1438,6 +1493,28 @@
 
         const timeString = item.publishedAtText || '<span class="gray">(No date)</span>';
 
+        const textSegment = item.textDisplay || !item.imageAttachment
+            ? `<div class="commentText" dir="auto">${item.textDisplay}</div>`
+            : '';
+
+        let mediaSegment = '';
+        if (item.imageAttachment) {
+            if (!item.imageAttachment.url) {
+                const unavailable = escapeHtml(item.imageAttachment.unavailableText || 'GIF unavailable');
+                mediaSegment = `<div class="cv-comment-media-placeholder">[${unavailable}]</div>`;
+            } else if (!options.showImg) {
+                mediaSegment = '<div class="cv-comment-media-placeholder">[GIF hidden]</div>';
+            } else {
+                const safeUrl = escapeHtml(item.imageAttachment.url);
+                const safeAlt = escapeHtml(item.imageAttachment.alt || 'Comment GIF');
+                mediaSegment = `<div class="cv-comment-media">
+                    <a class="cv-comment-gif-link" href="${safeUrl}" target="_blank" rel="noopener noreferrer">
+                        <img class="cv-comment-gif" src="${safeUrl}" alt="${safeAlt}" loading="lazy">
+                    </a>
+                </div>`;
+            }
+        }
+
         return `${pfpSegment}<div class="${contentClass}">
             <div class="commentHeader">
                 <span dir="auto"${opSegment}><a href="${channelUrl}" class="${authorClass}">${item.authorDisplayName}</a></span>
@@ -1447,7 +1524,7 @@
                 </span>
                 ${numSegment}
             </div>
-            <div class="commentText" dir="auto">${item.textDisplay}</div>
+            ${textSegment}${mediaSegment}
             ${likeSegment}${replySegment}
         </div>`;
     }
@@ -1580,6 +1657,31 @@
                 border-radius: 4px;
             }
             .cv-post-hidden-media {
+                font-size: 0.85rem;
+                opacity: 0.75;
+                font-style: italic;
+            }
+            .cv-comment-media {
+                margin-top: 0.4rem;
+            }
+            .cv-comment-gif-link {
+                display: inline-block;
+                border-radius: 8px;
+                overflow: hidden;
+                border: 1px solid var(--border-color, rgba(0, 0, 0, 0.15));
+                background-color: var(--dark-6, rgba(0, 0, 0, 0.04));
+                line-height: 0;
+            }
+            .cv-comment-gif {
+                display: block;
+                max-width: 240px;
+                max-height: 220px;
+                width: auto;
+                height: auto;
+                object-fit: contain;
+            }
+            .cv-comment-media-placeholder {
+                margin-top: 0.35rem;
                 font-size: 0.85rem;
                 opacity: 0.75;
                 font-style: italic;

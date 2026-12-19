@@ -11,7 +11,7 @@ A self-contained companion userscript (`comment-viewer-companion.user.js`) for [
    - **Also bypass server for video info** *(enabled when **Force local comments** is checked)*: Skips the server completely on submit, scraping video metadata locally before showing **Load all comments (via Companion)**.
 4. **Automatic Community Post support:** Submitting a Community Post URL or ID (or opening `?p=<post-url-or-id>` / `?lb=<post-id>`) automatically bypasses the server (since YouTube Data API v3 does not expose Community Posts), renders the full post body and attachments (images, polls/quizzes, embedded videos/playlists, and shared posts) in the metadata card, and lets you load all comments locally.
    - **Supported post formats:** `youtube.com/post/Ug...`, `youtube.com/@handle/community?lb=Ug...` (or `/channel/.../community?lb=Ug...`), and raw `Ug...` post IDs.
-5. **Direct browser loading:** Local loads scrape YouTube's internal InnerTube endpoints (`/watch`, `/post/...`, `/youtubei/v1/next`, and `/youtubei/v1/browse`) directly from your browser via `GM_xmlhttpRequest` (bypassing CORS), and render comments seamlessly inside the existing UI.
+5. **Direct browser loading:** Local loads scrape YouTube's internal InnerTube endpoints (`/watch`, `/post/...`, `/youtubei/v1/next`, and `/youtubei/v1/browse`) directly from your browser via `GM_xmlhttpRequest` (bypassing CORS), and render comments seamlessly inside the existing UI—including YouTube comment GIFs/image attachments inline (top-level comments and replies on both videos and Community Posts, respecting the **Don't load images** option with a `[GIF hidden]` placeholder).
 
 ## Installation
 
