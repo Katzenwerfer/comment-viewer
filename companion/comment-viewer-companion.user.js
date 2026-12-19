@@ -472,23 +472,76 @@
     }
 
     function buildEntityMap(response) {
-        const map = new Map();
+        const comments = new Map();
+        const surfaces = new Map();
         const mutations = response?.frameworkUpdates?.entityBatchUpdate?.mutations;
         if (!Array.isArray(mutations)) {
-            return map;
+            return { comments, surfaces };
         }
         for (const mutation of mutations) {
-            if (mutation?.entityKey && mutation?.payload?.commentEntityPayload) {
-                map.set(mutation.entityKey, mutation.payload.commentEntityPayload);
+            if (!mutation?.entityKey || !mutation?.payload) {
+                continue;
+            }
+            if (mutation.payload.commentEntityPayload) {
+                comments.set(mutation.entityKey, mutation.payload.commentEntityPayload);
+            } else if (mutation.payload.commentSurfaceEntityPayload) {
+                surfaces.set(mutation.entityKey, mutation.payload.commentSurfaceEntityPayload);
             }
         }
-        return map;
+        return { comments, surfaces };
+    }
+
+    function pickBestHttpsSourceUrl(sources) {
+        if (!Array.isArray(sources) || sources.length === 0) {
+            return null;
+        }
+        let bestUrl = null;
+        let bestArea = -1;
+        for (const src of sources) {
+            const url = typeof src?.url === 'string' ? src.url : '';
+            if (!/^https:\/\//i.test(url)) {
+                continue;
+            }
+            const width = Number(src.width) || 0;
+            const height = Number(src.height) || 0;
+            const area = width * height;
+            if (area >= bestArea) {
+                bestArea = area;
+                bestUrl = url;
+            }
+        }
+        return bestUrl;
+    }
+
+    function extractCommentImageAttachment(surface, entity) {
+        const vm = surface?.imageAttachmentViewModel?.commentImageAttachmentViewModel;
+        if (vm && typeof vm === 'object') {
+            const url = pickBestHttpsSourceUrl(vm.image?.sources);
+            const alt = vm.rendererContext?.accessibilityContext?.label || 'Comment GIF';
+            const unavailableText = vm.unavailableText || 'GIF unavailable';
+            return { url, alt, unavailableText };
+        }
+
+        const fallbackSources = entity?.attachment?.imageAttachmentPayload?.sources;
+        if (Array.isArray(fallbackSources)) {
+            const url = pickBestHttpsSourceUrl(fallbackSources);
+            if (url) {
+                return { url, alt: 'Comment GIF', unavailableText: 'GIF unavailable' };
+            }
+        }
+
+        return null;
     }
 
     function parseCommentFromModelOrRenderer(viewModel, legacyRenderer, entityMap, isReply) {
         if (viewModel) {
-            const entity = entityMap.get(viewModel.commentKey);
+            const commentsMap = entityMap?.comments instanceof Map ? entityMap.comments : entityMap;
+            const surfacesMap = entityMap?.surfaces instanceof Map ? entityMap.surfaces : null;
+            const entity = commentsMap instanceof Map ? commentsMap.get(viewModel.commentKey) : null;
             if (entity) {
+                const surface = surfacesMap && viewModel.commentSurfaceKey
+                    ? surfacesMap.get(viewModel.commentSurfaceKey)
+                    : null;
                 const props = entity.properties || {};
                 const author = entity.author || {};
                 const toolbar = entity.toolbar || {};
@@ -499,6 +552,7 @@
                 return {
                     id: props.commentId || viewModel.commentId || '',
                     textDisplay: formatTextAsHtml(rawText),
+                    imageAttachment: extractCommentImageAttachment(surface, entity),
                     authorDisplayName: escapeHtml(author.displayName || ''),
                     authorProfileImageUrl: author.avatarThumbnailUrl || '',
                     authorChannelId: author.channelId || '',
@@ -524,6 +578,7 @@
             return {
                 id: legacyRenderer.commentId || '',
                 textDisplay: formatTextAsHtml(extractRunsText(legacyRenderer.contentText)),
+                imageAttachment: null,
                 authorDisplayName: escapeHtml(extractRunsText(legacyRenderer.authorText)),
                 authorProfileImageUrl: avatarUrl,
                 authorChannelId: legacyRenderer.authorEndpoint?.browseEndpoint?.browseId || '',
