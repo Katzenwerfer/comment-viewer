@@ -18,3 +18,6 @@ trigger: always_on
 - This dev environment has **Deno** (`deno lint`, `deno eval`) and does **not** have Node.js/Yarn/npm installed—use Deno for local static linting and syntax checks (`globalThis` over `window` to satisfy `deno lint`'s `no-window` rule).
 - When Node.js/Yarn is available (e.g., CI or deployment), editing `public/` requires `yarn build` (Parcel 2) to rebuild `dist/` (which Express serves).
 - Respect `.eslintrc.json` rules (`es2020`, `prefer-const`, `no-unused-vars`, `gtag` global) when editing JavaScript files.
+
+## Plan Artifacts
+- When `/plan` is invoked while Plan Mode's read-only hook blocks `write_file`, use a plan-only handoff to write `implementation_plan.md` (without modifying repo files) so the user can review and approve the artifact before execution.

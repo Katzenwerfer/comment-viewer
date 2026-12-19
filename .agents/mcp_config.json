@@ -1,0 +1,19 @@
+{
+  "mcpServers": {
+    "firefox-mcp": {
+      "command": "firefox-mcp.cmd",
+      "args": [
+        "--connectExisting",
+        "--toolPreset",
+        "developer"
+      ]
+    },
+    "violentmonkey-mcp": {
+      "command": "violentmonkey-mcp.cmd",
+      "args": [
+        "--pair-file",
+        "C:\\Users\\vcam\\repos\\comment-viewer\\.agents\\pair.json"
+      ]
+    }
+  }
+}
